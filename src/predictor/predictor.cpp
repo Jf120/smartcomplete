@@ -535,8 +535,8 @@ void Predictor::on_text_accepted(const std::string& text) {
 
 void Predictor::learn_word(const std::string& word) {
     if (word.length() >= 2 && !dictionary_.trie().contains(word)) {
-        dictionary_.trie().insert(word, 5);
-        dictionary_.record_user_word(word, 1);
+        dictionary_.trie().insert(word, 25);
+        dictionary_.record_user_word(word, 5);
     }
 }
 
@@ -655,7 +655,7 @@ void Predictor::register_completed_word(const std::string& word, bool boost_trie
     }
 
     if (boost_trie) {
-        dictionary_.trie().boost(word, 1);
+        dictionary_.trie().boost(word, 3);
     }
 
     std::string lower = to_lower_ascii(word);

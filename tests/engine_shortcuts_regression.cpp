@@ -154,7 +154,7 @@ void modifier_keys_and_shift() {
 
 void compact_list() {
     for (const auto& input : {std::string("he"), std::string("hello "), std::string(":s")}) {
-        for (auto accept : {FcitxKey_Tab, FcitxKey_Return}) {
+        for (auto accept : {FcitxKey_Tab}) {
             fcitx::InputContextManager manager;
             Client client(manager);
             linuxcomplete::LinuxCompleteEngine engine(nullptr);
@@ -193,6 +193,19 @@ void compact_list() {
             EXPECT(client.inputPanel().preedit().toString().empty());
             EXPECT(client.inputPanel().clientPreedit().toString().empty());
         }
+    }
+    // Enter commits the raw buffer and passes through so the app inserts a newline.
+    {
+        fcitx::InputContextManager manager;
+        Client client(manager);
+        linuxcomplete::LinuxCompleteEngine engine(nullptr);
+        EXPECT(send(engine, client, fcitx::Key(FcitxKey_h)));
+        EXPECT(send(engine, client, fcitx::Key(FcitxKey_e)));
+        EXPECT(client.inputPanel().candidateList() != nullptr);
+        EXPECT(!send(engine, client, fcitx::Key(FcitxKey_Return)));
+        EXPECT(client.committed == "he");
+        EXPECT(client.inputPanel().candidateList() == nullptr);
+        EXPECT(client.inputPanel().clientPreedit().toString().empty());
     }
     // Clicking uses the same visible candidates and commit path as the keyboard.
     fcitx::InputContextManager manager;
@@ -273,7 +286,10 @@ void committed_text_replaces_preedit() {
         EXPECT(client.displayed_preedit.size() > 2);
         EXPECT(client.displayed_preedit.rfind("he", 0) == 0);
         if (mode == 0) EXPECT(send(engine, client, fcitx::Key(FcitxKey_Tab)));
-        if (mode == 1) EXPECT(send(engine, client, fcitx::Key(FcitxKey_Return)));
+        if (mode == 1) {
+            EXPECT(!send(engine, client, fcitx::Key(FcitxKey_Return)));
+            EXPECT(client.committed == "he");
+        }
         if (mode == 2) {
             auto list = client.inputPanel().candidateList();
             EXPECT(list != nullptr);

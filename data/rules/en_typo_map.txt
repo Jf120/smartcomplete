@@ -3,7 +3,6 @@ abuot	about
 accomodate	accommodate
 acheive	achieve
 adress	address
-advise	advice
 agian	again
 agressive	aggressive
 ahve	have
@@ -15,7 +14,6 @@ arent	aren't
 arguement	argument
 asap	asap
 basicly	basically
-bc	because
 bday	birthday
 beacuse	because
 beautful	beautiful
@@ -129,9 +127,7 @@ millenium	millennium
 mis	miss
 mispell	misspell
 monht	month
-mount	month
 mounth	month
-msg	message
 msgd	messaged
 naturaly	naturally
 neccessary	necessary
@@ -148,7 +144,6 @@ particulary	particularly
 peopel	people
 persistance	persistence
 persue	pursue
-pic	picture
 plese	please
 pls	please
 poeple	people
@@ -158,13 +153,11 @@ practise	practice
 prefered	preferred
 priviledge	privilege
 privlege	privilege
-prob	probably
 probaly	probably
 probbaly	probably
 profesional	professional
 proffesional	professional
 publically	publicly
-ques	question
 questionaire	questionnaire
 questions	question
 queston	question
@@ -179,7 +172,6 @@ refered	referred
 refference	reference
 relevent	relevant
 resistence	resistance
-rn	right now
 runing	running
 rythm	rhythm
 seize	seize
@@ -209,7 +201,6 @@ theres	there's
 theyre	they're
 thier	their
 thnaks	thanks
-tho	though
 thornes	thrones
 threshhold	threshold
 throns	thrones
@@ -232,7 +223,6 @@ tyrany	tyranny
 u	you
 unfortunatly	unfortunately
 untill	until
-ur	your
 usefull	useful
 vaccum	vacuum
 wach	watch
@@ -271,5 +261,4 @@ wouldnt	wouldn't
 writting	writing
 wtih	with
 youre	you're
-yr	your
 yrs	yours

@@ -213,8 +213,8 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         return;
     }
 
-    // ── Tab / Enter: accept candidate ──
-    if (key.check(FcitxKey_Tab) || key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
+    // ── Tab: accept candidate ──
+    if (key.check(FcitxKey_Tab)) {
         if (!current_candidates_.empty()) {
             int idx = (selected_index_ >= 0) ? selected_index_ : 0;
             if (idx >= static_cast<int>(current_candidates_.size())) idx = 0;
@@ -222,16 +222,19 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             event.filterAndAccept();
             return;
         }
-        if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
-            if (!predictor_->buffer().empty()) {
-                if (predictor_->buffer().length() >= 3) predictor_->learn_word(predictor_->buffer());
-                ic->commitString(predictor_->buffer());
-                predictor_->on_word_boundary();
-            }
-            predictor_->on_sentence_boundary();
-            current_candidates_.clear();
-            clear_state(ic);
+        return;
+    }
+
+    // ── Enter: commit raw buffer and let the app insert a newline ──
+    if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
+        if (!predictor_->buffer().empty()) {
+            if (predictor_->buffer().length() >= 3) predictor_->learn_word(predictor_->buffer());
+            ic->commitString(predictor_->buffer());
+            predictor_->on_word_boundary();
         }
+        predictor_->on_sentence_boundary();
+        current_candidates_.clear();
+        clear_state(ic);
         return;
     }
 

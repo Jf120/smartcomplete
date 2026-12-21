@@ -101,11 +101,11 @@ int main() {
            "existing dictionary words should not be persisted into learned.txt", ok);
     expect(!file_contains(learned_words, "you doing"),
            "multi-word phrases must not be persisted as a single learned word", ok);
-    expect(file_contains(learned_bigrams, "how are 2"),
+    expect(file_contains(learned_bigrams, "how are 10"),
            "accepted words should still teach sequential bigrams", ok);
-    expect(file_contains(learned_bigrams, "are you 2"),
+    expect(file_contains(learned_bigrams, "are you 10"),
            "phrase acceptance should learn the first token transition", ok);
-    expect(file_contains(learned_bigrams, "you doing 2"),
+    expect(file_contains(learned_bigrams, "you doing 10"),
            "phrase acceptance should learn internal phrase transitions", ok);
     expect(file_contains(user_freq, "you 1"),
            "phrase acceptance should increase user frequency per token", ok);

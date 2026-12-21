@@ -91,7 +91,7 @@ void NgramModel::learn(const std::string& word1, const std::string& word2) {
     std::string w1 = to_lower(word1);
     std::string w2 = to_lower(word2);
     if (w1.empty() || w2.empty()) return;
-    bigrams_[w1][w2] += 2;  // Gradual learning — needs multiple uses to become strong
+    bigrams_[w1][w2] += 10;  // Adapt quickly to the user's phrasing
 }
 
 } // namespace linuxcomplete
