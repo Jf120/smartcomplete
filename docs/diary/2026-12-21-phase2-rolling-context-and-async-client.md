@@ -81,3 +81,9 @@ Continuing from [`2026-12-20-fork-and-baseline.md`](2026-12-20-fork-and-baseline
   - `linuxcomplete_context_buffer`: `0.00 sec`
   - `linuxcomplete_async_ai_reranker`: `1.67 sec`
   - `linuxcomplete_engine_phase2_regression`: `0.26 sec`
+
+## Follow-up — Removed `latam` Layout & Added Native XCompose (`Shift+CapsLock`) Support
+
+- **Root cause of recurring Spanish (`latam`) layout:** `~/.config/omarchy/keyboard-layouts` listed `us,latam`, and Omarchy's `indicator.py` switches Hyprland to `latam` on slot 2 without switching back to `us` on slot 3 (`linuxcomplete`). Permanently changed `~/.config/omarchy/keyboard-layouts` to `XKBLAYOUT=us` / `XKBVARIANT=` and ran `hyprctl reload` (verified `l "us"`, `o "omarchy:shift_caps_compose"`, `active keymap: English (US)`).
+- **XCompose forwarding gap fixed in `src/engine/engine.{h,cpp}`:** `LinuxCompleteEngine` previously never called `instance_->processComposeString()`, so `Shift+CapsLock` (`Multi_key`) and dead-key sequences failed whenever SmartComplete was active. Added `handle_compose()` (skips modifiers mid-sequence so `Shift+~` works, flushes raw preedit before composing, handles `std::nullopt` / empty / committed strings, resets compose on `Ctrl`/`Alt`/`deactivate`/`reset`, and clears rolling context in password/sensitive/URL fields and blocklisted programs).
+- **Verification:** Added `test_xcompose_accents_and_privacy()` to `tests/engine_phase2_regression.cpp` (mid-word accent, `Shift_L` mid-sequence, multi-word macro, invalid sequence recovery, and password/terminal context privacy). Rebuilt cleanly and re-ran `ctest --test-dir build --output-on-failure`: **16/16 passed (100%) in 7.00 sec**.

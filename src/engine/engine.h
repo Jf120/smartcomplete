@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <fcitx/addonfactory.h>
@@ -66,9 +67,16 @@ public:
     fcitx::Instance* instance() { return instance_; }
 
     // Inspection & test hooks
+    struct ComposeHooks {
+        std::function<bool(fcitx::InputContext*)> is_composing;
+        std::function<std::optional<std::string>(fcitx::InputContext*, fcitx::KeySym)> process_compose_string;
+        std::function<void(fcitx::InputContext*)> reset_compose;
+    };
+
     const std::string& context_text() const { return context_buffer_.text(); }
     uint64_t current_generation() const { return generation_.load(std::memory_order_acquire); }
     void set_main_loop_dispatcher_for_test(MainLoopDispatcher dispatcher);
+    void set_compose_hooks_for_test(ComposeHooks hooks);
 
 private:
     struct AutoCorrectResult {
@@ -86,6 +94,7 @@ private:
     bool has_active_ic_ = false;
     fcitx::ICUUID active_ic_uuid_{};
     MainLoopDispatcher main_loop_dispatcher_;
+    ComposeHooks compose_hooks_;
     int selected_index_ = -1;
     std::vector<Candidate> current_candidates_;  // Cached filtered candidates
 
@@ -103,7 +112,12 @@ private:
                                bool next_word_mode);
     void show_candidate_list(fcitx::InputContext* ic, const fcitx::Text& preedit);
     void clear_state(fcitx::InputContext* ic);
+    bool is_protected_field(fcitx::InputContext* ic) const;
     bool bypass_protected_field(fcitx::InputContext* ic);
+    bool is_composing_ic(fcitx::InputContext* ic) const;
+    std::optional<std::string> process_compose_ic(fcitx::InputContext* ic, fcitx::KeySym sym);
+    void reset_compose_ic(fcitx::InputContext* ic);
+    bool handle_compose(fcitx::InputContext* ic, fcitx::KeyEvent& event);
     bool is_letter_key(const fcitx::Key& key, std::string& ch) const;
     bool is_cursor_jump_key(const fcitx::Key& key) const;
     AutoCorrectResult detect_space_autocorrect() const;

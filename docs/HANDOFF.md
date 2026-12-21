@@ -19,7 +19,7 @@ Engineering diary:
   - `upstream` → `https://github.com/ekremx25/smartcomplete.git`
 - **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
 - **Current branch:** `feat/phase2-async-context` (Phase 2 complete and committed locally; not pushed yet).
-- **Verified status:** `ctest --test-dir build --output-on-failure` → **16/16 passed (100%) in 7.05 sec**.
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **16/16 passed (100%) in 7.00 sec**.
 
 ## What Is Done
 
@@ -68,7 +68,8 @@ systemctl --user restart omarchy-fcitx5.service
 - **Stop `omarchy-fcitx5.service` before editing `~/.config/fcitx5/profile`**, otherwise Fcitx5 may overwrite the file on shutdown.
 - **Omarchy Fcitx5 toggle key:** `~/.config/fcitx5/config` leaves `Ctrl+Space` unbound and uses a lone `Shift_L` tap (`AltTriggerKeys=Shift_L`) to toggle between `keyboard-us` and `linuxcomplete`.
 - **No Qt GUI configtool:** `fcitx5-configtool` opens a folder because the Qt package isn't installed — edit `~/.config/fcitx5/profile` directly.
-- **Keyboard layout note:** `linuxcomplete` does **not** alter XKB layouts (`Allow Overriding System XKB Settings=False` in `wayland.conf`). If typing outputs Spanish punctuation, check Hyprland's active layout with `hyprctl getoption input:kb_layout` and reset with `hyprctl switchxkblayout all 0`.
+- **Keyboard layout note:** Removed `latam` from `~/.config/omarchy/keyboard-layouts` (`XKBLAYOUT=us`, `XKBVARIANT=`, keeping `omarchy:shift_caps_compose`). `Shift+CapsLock` (`Multi_key`) and dead-key XCompose sequences are now forwarded natively via `Instance::processComposeString()` in `src/engine/engine.cpp`.
+- **ActiveByDefault:** Set `ActiveByDefault=True` in `~/.config/fcitx5/config` so SmartComplete stays active across restarts without needing `Super + I`.
 - **Hardcoded Space contractions** (`i am` → `I'm`, `it is` → `it's`, etc.) in `detect_space_autocorrect()` (`src/engine/engine.cpp`) remain active; gate behind a config flag if desired.
 
 ## Next Steps (Continue Here)

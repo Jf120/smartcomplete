@@ -93,6 +93,10 @@ void LinuxCompleteEngine::set_main_loop_dispatcher_for_test(MainLoopDispatcher d
     main_loop_dispatcher_ = std::move(dispatcher);
 }
 
+void LinuxCompleteEngine::set_compose_hooks_for_test(ComposeHooks hooks) {
+    compose_hooks_ = std::move(hooks);
+}
+
 uint64_t LinuxCompleteEngine::bump_generation() {
     const uint64_t next = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (async_reranker_) {
@@ -134,6 +138,7 @@ void LinuxCompleteEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputC
 }
 
 void LinuxCompleteEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
+    reset_compose_ic(event.inputContext());
     if (predictor_) predictor_->clear_buffer();
     reset_context_and_generation();
     has_active_ic_ = false;
@@ -142,6 +147,7 @@ void LinuxCompleteEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::Inpu
 }
 
 void LinuxCompleteEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
+    reset_compose_ic(event.inputContext());
     if (predictor_) predictor_->clear_buffer();
     reset_context_and_generation();
     has_active_ic_ = false;
@@ -153,14 +159,16 @@ void LinuxCompleteEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputCont
 // Key event handling
 // ═══════════════════════════════════════════
 
-bool LinuxCompleteEngine::bypass_protected_field(fcitx::InputContext* ic) {
+bool LinuxCompleteEngine::is_protected_field(fcitx::InputContext* ic) const {
     if (!ic) return false;
     const auto flags = ic->capabilityFlags();
-    if (!flags.test(fcitx::CapabilityFlag::Url) &&
-        !flags.test(fcitx::CapabilityFlag::Password) &&
-        !flags.test(fcitx::CapabilityFlag::Sensitive)) {
-        return false;
-    }
+    return flags.test(fcitx::CapabilityFlag::Url) ||
+           flags.test(fcitx::CapabilityFlag::Password) ||
+           flags.test(fcitx::CapabilityFlag::Sensitive);
+}
+
+bool LinuxCompleteEngine::bypass_protected_field(fcitx::InputContext* ic) {
+    if (!is_protected_field(ic)) return false;
     // Never inject a completion or retain context from URL/password/sensitive fields.
     if (predictor_) predictor_->on_sentence_boundary();
     reset_context_and_generation();
@@ -169,10 +177,96 @@ bool LinuxCompleteEngine::bypass_protected_field(fcitx::InputContext* ic) {
     return true;
 }
 
+bool LinuxCompleteEngine::is_composing_ic(fcitx::InputContext* ic) const {
+    if (!ic) return false;
+    if (compose_hooks_.is_composing) return compose_hooks_.is_composing(ic);
+    return instance_ ? instance_->isComposing(ic) : false;
+}
+
+std::optional<std::string> LinuxCompleteEngine::process_compose_ic(fcitx::InputContext* ic,
+                                                                   fcitx::KeySym sym) {
+    if (!ic) return std::nullopt;
+    if (compose_hooks_.process_compose_string) {
+        return compose_hooks_.process_compose_string(ic, sym);
+    }
+    return instance_ ? instance_->processComposeString(ic, sym) : std::nullopt;
+}
+
+void LinuxCompleteEngine::reset_compose_ic(fcitx::InputContext* ic) {
+    if (!ic) return;
+    if (compose_hooks_.reset_compose) {
+        compose_hooks_.reset_compose(ic);
+        return;
+    }
+    if (instance_) instance_->resetCompose(ic);
+}
+
+bool LinuxCompleteEngine::handle_compose(fcitx::InputContext* ic, fcitx::KeyEvent& event) {
+    if (!ic || (!instance_ && !compose_hooks_.process_compose_string)) return false;
+
+    const auto key = event.key();
+    const bool was_composing = is_composing_ic(ic);
+
+    if (key.states().test(fcitx::KeyState::Ctrl) ||
+        key.states().test(fcitx::KeyState::Alt)) {
+        if (was_composing) reset_compose_ic(ic);
+        return false;
+    }
+
+    const auto sym = key.sym();
+    const bool is_trigger =
+        (sym == FcitxKey_Multi_key) ||
+        (sym >= FcitxKey_dead_grave && sym <= FcitxKey_dead_greek);
+    if (!was_composing && !is_trigger) return false;
+    if (was_composing && key.isModifier()) return false;
+
+    const bool allow_context =
+        !is_protected_field(ic) &&
+        !(predictor_ && predictor_->is_program_disabled(ic->program()));
+    if (!allow_context) {
+        reset_context_and_generation();
+    }
+
+    if (predictor_ && !predictor_->buffer().empty()) {
+        const std::string buf = predictor_->buffer();
+        ic->commitString(buf);
+        if (allow_context) {
+            context_buffer_.append(buf);
+            bump_generation();
+        }
+        predictor_->clear_buffer();
+        current_candidates_.clear();
+        clear_state(ic);
+    }
+
+    const auto composed = process_compose_ic(ic, sym);
+    if (!composed.has_value()) {
+        reset_compose_ic(ic);
+        if (was_composing) {
+            event.filterAndAccept();
+            return true;
+        }
+        return false;
+    }
+    if (composed->empty()) {
+        event.filterAndAccept();
+        return true;
+    }
+
+    ic->commitString(*composed);
+    if (allow_context) {
+        context_buffer_.append(*composed);
+        bump_generation();
+    }
+    event.filterAndAccept();
+    return true;
+}
+
 void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& event) {
     auto* ic = event.inputContext();
     auto key = event.key();
     if (event.isRelease()) return;
+    if (handle_compose(ic, event)) return;
     if (bypass_protected_field(ic)) return;
 
     // Reset rolling context whenever focus moves to a different input context.

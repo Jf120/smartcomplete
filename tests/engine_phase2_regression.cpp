@@ -430,6 +430,98 @@ void test_async_ui_refresh_and_stale_drop() {
     }
 }
 
+void test_xcompose_accents_and_privacy() {
+    const std::string conf =
+        R"({"max_candidates":8,"min_prefix_length":2,"min_candidate_score":0,)"
+        R"("complete_word_extension_min_score":0,"ai_rerank_enabled":false,)"
+        R"("disabled_programs_extend":["ghostty"]})";
+    IsolatedHome home(conf);
+    fcitx::InputContextManager manager;
+    Client client(manager);
+    linuxcomplete::LinuxCompleteEngine engine(nullptr);
+
+    // Minimal stateful fake XCompose table matching Omarchy's Shift+CapsLock behavior.
+    std::vector<fcitx::KeySym> seq;
+    auto reset_seq = [&](fcitx::InputContext*) { seq.clear(); };
+    auto is_comp = [&](fcitx::InputContext*) { return !seq.empty(); };
+    auto process_comp = [&](fcitx::InputContext*, fcitx::KeySym sym) -> std::optional<std::string> {
+        if (seq.empty()) {
+            if (sym == FcitxKey_Multi_key) {
+                seq.push_back(sym);
+                return std::string{};
+            }
+            return std::nullopt;
+        }
+        seq.push_back(sym);
+        if (seq.size() == 2) {
+            if (sym == FcitxKey_apostrophe || sym == FcitxKey_asciitilde || sym == FcitxKey_space) {
+                return std::string{};
+            }
+            return std::nullopt;
+        }
+        if (seq.size() == 3) {
+            const auto mod = seq[1];
+            seq.clear();
+            if (mod == FcitxKey_apostrophe && sym == FcitxKey_a) return std::string("á");
+            if (mod == FcitxKey_apostrophe && sym == FcitxKey_e) return std::string("é");
+            if (mod == FcitxKey_asciitilde && sym == FcitxKey_n) return std::string("ñ");
+            if (mod == FcitxKey_space && sym == FcitxKey_n) return std::string("Test User");
+            return std::nullopt;
+        }
+        seq.clear();
+        return std::nullopt;
+    };
+
+    engine.set_compose_hooks_for_test({is_comp, process_comp, reset_seq});
+
+    // 1. Mid-word accent: "caf" + Multi_key + ' + e -> "café"
+    type_word(engine, client, "caf");
+    send(engine, client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, client, fcitx::Key(FcitxKey_apostrophe));
+    send(engine, client, fcitx::Key(FcitxKey_e));
+    EXPECT(client.committed == "café");
+    EXPECT(engine.context_text() == "café");
+
+    // 2. Modifier mid-sequence (Shift_L before '~') must not break compose.
+    send(engine, client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, client, fcitx::Key(FcitxKey_Shift_L));
+    send(engine, client, fcitx::Key(FcitxKey_asciitilde, fcitx::KeyState::Shift));
+    send(engine, client, fcitx::Key(FcitxKey_n));
+    EXPECT(client.committed == "caféñ");
+    EXPECT(engine.context_text() == "caféñ");
+
+    // 3. Multi-word macro: Multi_key + Space + n -> "Test User"
+    send(engine, client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    send(engine, client, fcitx::Key(FcitxKey_n));
+    EXPECT(client.committed == "caféñTest User");
+    EXPECT(engine.context_text() == "caféñTest User");
+
+    // 4. Invalid sequence: Multi_key + z is consumed cleanly, next letter types normally.
+    send(engine, client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, client, fcitx::Key(FcitxKey_z));
+    EXPECT(seq.empty());
+    type_word(engine, client, "ok");
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    EXPECT(client.committed == "caféñTest Userok ");
+
+    // 5. Password field & disabled program: compose commits to client without leaking into context.
+    Client pw_client(manager);
+    pw_client.setCapabilityFlags(fcitx::CapabilityFlag::Password);
+    send(engine, pw_client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, pw_client, fcitx::Key(FcitxKey_apostrophe));
+    send(engine, pw_client, fcitx::Key(FcitxKey_a));
+    EXPECT(pw_client.committed == "á");
+    EXPECT(engine.context_text().empty());
+
+    Client term_client(manager, "ghostty");
+    send(engine, term_client, fcitx::Key(FcitxKey_Multi_key));
+    send(engine, term_client, fcitx::Key(FcitxKey_apostrophe));
+    send(engine, term_client, fcitx::Key(FcitxKey_a));
+    EXPECT(term_client.committed == "á");
+    EXPECT(engine.context_text().empty());
+}
+
 } // namespace
 
 int main() {
@@ -437,6 +529,7 @@ int main() {
     test_context_tracking_and_cap();
     test_context_resets();
     test_async_ui_refresh_and_stale_drop();
+    test_xcompose_accents_and_privacy();
     std::cout << "Engine Phase 2 regression failures: " << failures << '\n';
     return failures ? 1 : 0;
 }
