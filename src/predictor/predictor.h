@@ -59,6 +59,7 @@ struct PredictorConfig {
         "tilix", "hyper", "terminology", "blackbox",
         "ptyxis", "cool-retro-term", "termite",
         "omacast", "walker", "fuzzel", "rofi", "wofi", "tofi", "vicinae",
+        "quickshell", "omarchy-shell",
         "zsh", "bash", "fish", "tmux", "screen"
     };
 };

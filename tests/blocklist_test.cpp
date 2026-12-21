@@ -31,6 +31,8 @@ void test_default_blocklist_has_common_terminals() {
     EXPECT(p.is_program_disabled("omacast"));
     EXPECT(p.is_program_disabled("omacast-search"));
     EXPECT(p.is_program_disabled("walker"));
+    EXPECT(p.is_program_disabled("quickshell"));
+    EXPECT(p.is_program_disabled("omarchy-shell"));
     EXPECT(p.is_program_disabled("gnome-terminal"));
     EXPECT(p.is_program_disabled("konsole"));
     EXPECT(p.is_program_disabled("xterm"));
