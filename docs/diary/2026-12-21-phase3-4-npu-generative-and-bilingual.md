@@ -13,7 +13,7 @@ Following the Phase 2 XCompose fix (`9ec8889`), live testing revealed three UX/c
 ## What We Decided
 
 - **Live system fixes:**
-  - Updated `~/.XCompose` macro `<Multi_key> <space> <n>` to `"Jorge Flores Hammond"`.
+  - Updated `~/.XCompose` macro `<Multi_key> <space> <n>` to `"Your Full Name"`.
   - Cleared `0=Shift_L` from `[Hotkey/AltTriggerKeys]` in `~/.config/fcitx5/config` (keeping `ActiveByDefault=True`) and restarted via `omarchy-restart-xcompose`.
 - **SmartComplete bug fixes on `feat/phase3-4-npu-bilingual`:**
   - Split `is_protected_field()` into `is_bypass_field()` (`Url | Password` — full bypass) and `is_sensitive_field()` (`Sensitive` — still shows Tier 1 offline predictions, but never learns words, stores context, or calls Tier 2 AI).
@@ -65,7 +65,7 @@ Following the Phase 2 XCompose fix (`9ec8889`), live testing revealed three UX/c
   - `fcitx5-remote -n` → `linuxcomplete`
   - `hyprctl getoption input:kb_layout` → `us`
   - `~/.config/fcitx5/config` → empty `[Hotkey/AltTriggerKeys]`, `ActiveByDefault=True`
-  - `~/.XCompose` → `<Multi_key> <space> <n> : "Jorge Flores Hammond"`
+  - `~/.XCompose` → `<Multi_key> <space> <n> : "Your Full Name"`
 - **Pending user action:** Run `sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service` for the C++ updates, and run `./scripts/setup-npu-backend.sh` when ready to install OpenVINO NPU packages + download `Qwen2-0.5B-Instruct-int4-ov` (~380 MB) and benchmark real NPU p50/p95 latency.
 
 ## Live Intel NPU 4 Bring-Up & Benchmarks
@@ -91,4 +91,5 @@ Following the Phase 2 XCompose fix (`9ec8889`), live testing revealed three UX/c
     - `'Muchas gracias por '` → `'su tiempo y su experiencia'` (`184.3 ms` warm)
     - `'Buenos días, ¿cómo '` → `'estás?'` (`138.7 ms` warm)
   - **`/v1/chat/completions` smoke test:** `"Reply with one word: pong"` → `"Pong"`.
-- **CTest verification:** **18/18 passed (100%) in 8.00 sec**.
+  - **Cache cleanup:** Removed stale 268 MiB `.blob` left over from Arch's `openvino 2026.4.1`; verified NPU still loads in `1.08s` using only the 17 MiB `2026.5.1.0` cache blob and serves completions cleanly.
+  - **CTest verification:** **18/18 passed (100%) in 8.00 sec**.

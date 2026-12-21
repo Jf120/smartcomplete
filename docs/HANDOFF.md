@@ -6,6 +6,11 @@ Evolve this fork of `ekremx25/smartcomplete` into a **Hex Keyboard–style**, sy
 - **Tier 1 (instant, < 5 ms):** Bilingual EN/ES C++ trie (accent-insensitive matching on a US keyboard), typo map, bigrams, phrases, grammar rules, and fast personal learning.
 - **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`llmware/llama-3.2-1b-instruct-npu-ov`, symmetric INT4) on `127.0.0.1:11439` for 1–3 word continuations (and reusable by other local agents/tools via OpenAI-compatible HTTP).
 
+Documentation:
+- [`docs/USER_GUIDE.md`](USER_GUIDE.md) — Product manual (setup, shortcuts, config reference, reusing the NPU server, troubleshooting)
+- [`docs/HOW_IT_WORKS.md`](HOW_IT_WORKS.md) — Educational deep-dive & glossary explaining every technology in the stack
+- [`docs/DECISIONS.md`](DECISIONS.md) — Architecture Decision Records (ADR-001 through ADR-011)
+
 Full architecture and roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
 Engineering diary:
 - [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md)
@@ -29,7 +34,7 @@ Engineering diary:
 ### Live System Configuration
 - `~/.config/omarchy/keyboard-layouts`: `XKBLAYOUT=us` / `XKBVARIANT=` (`latam` permanently removed).
 - `~/.config/fcitx5/config`: `ActiveByDefault=True`, empty `[Hotkey/AltTriggerKeys]` (no accidental `Shift_L` toggle).
-- `~/.XCompose`: `<Multi_key> <space> <n> : "Jorge Flores Hammond"`.
+- `~/.XCompose`: `<Multi_key> <space> <n> : "Your Full Name"`.
 - `~/.config/linuxcomplete/linuxcomplete.conf`: `disabled_programs_extend` includes `ghostty`, `antigravity`, `antigravity-ide`, `nvim`, `vim`.
 
 ### Bug Fixes + Phase 3 + Phase 4 (`feat/phase3-4-npu-bilingual`)

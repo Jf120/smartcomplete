@@ -1,0 +1,196 @@
+# Architecture Decision Records (ADRs)
+
+This document records every major technical and product decision made in this fork of `ekremx25/smartcomplete`, including the context, alternatives considered, rationale, trade-offs, and measured outcome.
+
+> **Why keep ADRs?** Code shows *what* the system does today; ADRs explain *why* it is built this way and prevent future contributors from accidentally re-introducing bugs or discarded approaches.
+
+---
+
+## Index
+
+| ID | Title | Status | Area |
+|---|---|---|---|
+| [ADR-001](#adr-001-forking-smartcomplete--omarchy-safe-install) | Forking `smartcomplete` & Omarchy-Safe Install | Accepted | Build / OS |
+| [ADR-002](#adr-002-ux-baseline-tweaks-tab-only-accept-typo-cleanup-faster-learning) | UX Baseline Tweaks (`Tab`-Only, Typo Cleanup, Learning) | Accepted | UX |
+| [ADR-003](#adr-003-two-tier-prediction-architecture) | Two-Tier Prediction Architecture | Accepted | Architecture |
+| [ADR-004](#adr-004-persistent-libcurl-client--generation-counter-cancellation) | Persistent `libcurl` Client & Generation Counter | Accepted | Async / Net |
+| [ADR-005](#adr-005-native-fcitx5-xcompose--us-only-xkb-layout) | Native Fcitx5 XCompose & US-Only XKB Layout | Accepted | Input Stack |
+| [ADR-006](#adr-006-privacy--reliability-guards) | Privacy & Reliability Guards | Accepted | Privacy / UX |
+| [ADR-007](#adr-007-bilingual-en--es-tier-1-without-layout-switching) | Bilingual EN/ES Tier 1 Without Layout Switching | Accepted | NLP / Data |
+| [ADR-008](#adr-008-dedicated-intel-npu-loopback-server-over-omarchy-local-ai) | Dedicated Intel NPU Loopback Server vs `omarchy-local-ai` | Accepted | Local AI |
+| [ADR-009](#adr-009-model-selection-llama-32-1b-npu-ov-over-qwen2-05b-int4-ov) | Model Selection: `llama-3.2-1b-npu-ov` vs `qwen2-0.5b` | Accepted | Local AI |
+| [ADR-010](#adr-010-isolated-uv-python-312-venv-with-intels-avx2-openvino-genai-wheel) | Isolated `uv` Venv + Intel AVX2 `openvino-genai` Wheel | Accepted | Packaging |
+| [ADR-011](#adr-011-continuation-prompt-wrapper--chat-template-eos-stopping) | Continuation Prompt Wrapper & Chat-Template EOS | Accepted | Prompting |
+
+---
+
+## ADR-001: Forking `smartcomplete` & Omarchy-Safe Install
+
+- **Context:** We wanted system-wide, Hex Keyboard–style predictive autocomplete on Arch Linux / Omarchy (Wayland + Hyprland + Fcitx5). Writing a Fcitx5 addon, dictionary loader, grammar engine, and CMake/CTest harness from scratch would duplicate months of working code.
+- **Options Considered:**
+  1. Build a brand-new Wayland/Fcitx5 daemon from scratch.
+  2. Fork `ekremx25/smartcomplete` and run its bundled `./install.sh`.
+  3. Fork `ekremx25/smartcomplete` and install only the compiled Fcitx5 plugin via `cmake --install build`.
+- **Decision:** Option 3 — fork `ekremx25/smartcomplete` (preserving `upstream` remote) and always install via `cmake -B build -DCMAKE_INSTALL_PREFIX=/usr && cmake --build build && sudo cmake --install build`, restarting `omarchy-fcitx5.service`.
+- **Why / Trade-offs:** `./install.sh` edits Hyprland autostart/environment files and Fcitx5 profile settings that Omarchy already manages, risking broken updates or conflicting keybinds. Installing only the addon keeps OS configuration clean and predictable. Trade-off: users on Omarchy configure `~/.config/fcitx5/` and `~/.config/linuxcomplete/` manually (documented in [`USER_GUIDE.md`](USER_GUIDE.md)).
+- **Outcome:** Clean, repeatable build/test/install loop on `main` (`310e980`) with zero edits to Omarchy system configs.
+
+---
+
+## ADR-002: UX Baseline Tweaks (`Tab`-Only Accept, Typo Cleanup, Faster Learning)
+
+- **Context:** Real-world typing in upstream `smartcomplete` felt intrusive: pressing `Enter` accepted a suggestion instead of submitting a message/newline, several aggressive typo rules rewrote valid words or acronyms, and personal learning required too many repetitions to overtake default dictionary frequencies.
+- **Options Considered:**
+  1. Keep `Enter` accepting highlighted candidates.
+  2. Make `Tab` the sole accept key (`Enter` always inserts a newline / submits).
+  3. Remove only broken typo rules vs disabling the typo map entirely.
+- **Decision:**
+  - `Tab` accepts suggestions; `Enter` flushes the buffer and passes through to the app.
+  - Removed 11 false-positive typo rules while keeping genuine common typos (`dont` → `don't`, etc.).
+  - Tuned personal learning weights so repeated user selections rise quickly in ranking.
+- **Why / Trade-offs:** Muscle memory across chat apps, forms, and editors expects `Enter` to send or add a newline — accidentally inserting a wrong word is far more frustrating than pressing `Tab`. Keeping curated typo fixes retains value without fighting intentional text.
+- **Outcome:** Committed on `main` (`310e980`); regression tests verify `Enter` never hijacks submissions.
+
+---
+
+## ADR-003: Two-Tier Prediction Architecture
+
+- **Context:** A local LLM takes ~90–210 ms per prediction on an Intel NPU (or hundreds of ms on CPU). Blocking keystrokes on an LLM makes typing feel sluggish and breaks flow; relying only on a static dictionary misses multi-word, context-aware continuations like Hex Keyboard.
+- **Options Considered:**
+  1. Tier 1 only (dictionary/n-grams/rules — fast, no sentence awareness).
+  2. LLM only (context-aware, but slow on every keypress and drains battery).
+  3. Two-tier hybrid: instant Tier 1 (`< 5 ms`) + rolling context + debounced async Tier 2 (`~90–100 ms`).
+- **Decision:** Option 3 — **Tier 1** (`Predictor`, pure C++17) answers synchronously on every keypress in `< 5 ms`. A **rolling UTF-8 context buffer** (~150 chars, `RollingContextBuffer`) tracks recent text, and **Tier 2** (`AsyncAiReranker`) fires only after a debounce pause (~90 ms) on a background thread.
+- **Why / Trade-offs:** Typing never stalls, even if the AI server is offline, busy, or unloaded to save battery. When the user pauses briefly, Tier 2 enriches or prepends 1–3 word continuations seamlessly via Fcitx5's `EventDispatcher`. Trade-off: slightly higher architectural complexity (thread coordination and stale-response cancellation, addressed in ADR-004).
+- **Outcome:** Instant keystroke feedback with seamless async AI upgrades.
+
+---
+
+## ADR-004: Persistent `libcurl` Client & Generation Counter Cancellation
+
+- **Context:** Upstream `AiReranker` spawned a new process on every AI request using `fork()/execvp("curl", ...)` synchronously inside the prediction call. On every word, that paid process-spawn overhead, TCP handshake overhead, and blocked the input method.
+- **Options Considered:**
+  1. Keep `fork()/execvp("curl")` on a background thread.
+  2. Write raw POSIX sockets for HTTP/1.1.
+  3. Use `libcurl` directly with a persistent handle (HTTP/1.1 keep-alive + optional Unix socket), `CURLOPT_NOPROXY` for loopback, `CURLOPT_XFERINFOFUNCTION` cancellation, and a monotonic generation counter.
+- **Decision:** Option 3 — implemented in `src/predictor/ai_reranker.{h,cpp}`, paired with `Instance::eventDispatcher().scheduleWithContext(...)` in `src/engine/engine.cpp` to marshal UI updates safely back onto Fcitx5's main event loop.
+- **Why / Trade-offs:**
+  - Persistent `libcurl` eliminates fork/exec and TCP handshake latency (saving ~10–40 ms per call).
+  - Supporting `CURLOPT_UNIX_SOCKET_PATH` enables zero-TCP local IPC if desired.
+  - Explicitly setting `CURLOPT_NOPROXY` (`127.0.0.1,localhost,::1,[::1]` for TCP, `*` for Unix sockets) prevents system/sandbox `http_proxy` variables from hijacking loopback requests with `400 Bad Request`.
+  - A monotonic `generation` counter (bumped on every keystroke and arrow key) plus `CURLOPT_XFERINFOFUNCTION` aborts obsolete in-flight requests and guarantees stale predictions never overwrite fresh candidates.
+  - UI updates in Fcitx5 are not thread-safe, so marshaling via `scheduleWithContext` prevents races and use-after-free when an `InputContext` closes.
+- **Outcome:** Committed on `feat/phase2-async-context` (`3b09d56`), verified by `context_buffer_test`, `async_ai_reranker_test`, and `engine_phase2_regression`.
+
+---
+
+## ADR-005: Native Fcitx5 XCompose & US-Only XKB Layout
+
+- **Context:** Two painful live bugs hit daily bilingual typing:
+  1. Omarchy's keyboard indicator cycled `us → latam → linuxcomplete` without resetting the XKB layout back to `us`, causing Spanish (`latam`) punctuation/symbols to leak unexpectedly.
+  2. `Shift+CapsLock` (`Multi_key` / XCompose) for typing accents (`á é í ó ú ñ`) and custom text macros stopped working under `linuxcomplete`, and `[Hotkey/AltTriggerKeys] 0=Shift_L` silently toggled SmartComplete off whenever `Shift_L` was tapped alone.
+- **Options Considered:**
+  1. Keep both `us` and `latam` layouts and switch constantly.
+  2. Build a custom accent table inside SmartComplete.
+  3. Keep XKB strictly `us` (removing `latam`), clear `AltTriggerKeys`, keep `ActiveByDefault=True`, and forward `Multi_key` / dead keys into Fcitx5's native `instance_->processComposeString()` API.
+- **Decision:** Option 3 — implemented `handle_compose()` in `src/engine/engine.cpp` using Fcitx5's built-in compose engine (`processComposeString`, `isComposing`, `resetCompose`), plus live config updates (`~/.config/omarchy/keyboard-layouts` → `XKBLAYOUT=us`, `~/.config/fcitx5/config` → `ActiveByDefault=True` and empty `AltTriggerKeys`).
+- **Why / Trade-offs:** Reusing Fcitx5's native XCompose respects every sequence in the user's `~/.XCompose` (both accents and custom macros) with zero reimplementation. Keeping a single US layout eliminates layout-switching surprises — Spanish words are handled by accent-insensitive prediction (ADR-007) and `Shift+CapsLock` compose sequences.
+- **Outcome:** Committed at `9ec8889`. Both accents and custom `<Multi_key>` macros work reliably on a US keyboard.
+
+---
+
+## ADR-006: Privacy & Reliability Guards
+
+- **Context:** Live testing showed the suggestion bar disappearing unexpectedly in webmail/chat apps and shortcuts occasionally leaking letters into the prediction buffer.
+- **Root Causes Found:**
+  1. Many apps set `CapabilityFlag::Sensitive` on inputs with `autocomplete="off"` — our old `is_protected_field()` treated `Sensitive` identically to `Password`, hiding the entire popup.
+  2. `Super` shortcuts (e.g., Hyprland window bindings) weren't in the `Ctrl`/`Alt` flush-and-pass-through guard, so letters leaked into `buffer_`.
+  3. Blocklist prefix matching allowed the 2-char terminal entry `"st"` to match unrelated programs like `"steam"` or `"studio"`.
+- **Decision:**
+  - Split `is_protected_field()` into:
+    - `is_bypass_field()` (`Url | Password`) → full bypass (no popup, no buffer, no AI).
+    - `is_sensitive_field()` (`Sensitive`) → show **Tier 1 offline suggestions only**; never learn words, store context, or send text to Tier 2 AI.
+  - Add `KeyState::Super`, `Super_L`, and `Super_R` to shortcut flush/pass-through handling.
+  - Restrict blocklist prefix matching to entries with length `>= 4` chars (exact match only for shorter entries like `"st"`).
+  - Add env-gated `LINUXCOMPLETE_DEBUG=1` once-per-IC bypass logging.
+- **Why / Trade-offs:** Preserves strong privacy guarantees (passwords, URLs, and sensitive fields never hit disk or any AI endpoint) while restoring helpful offline suggestions in ordinary chat/mail fields. Note: intentional blocklist entries such as `antigravity`, `ghostty`, `nvim`, and `vim` still disable SmartComplete inside those apps.
+- **Outcome:** Committed at `ad64544` and covered by `blocklist_test` and `engine_phase2_regression`.
+
+---
+
+## ADR-007: Bilingual EN/ES Tier 1 Without Layout Switching
+
+- **Context:** Typing both English and Spanish on a US keyboard requires either constant layout switching (annoying) or typing unaccented ASCII (`manana`, `informacion`, `espanol`) and manually fixing accents later.
+- **Options Considered:**
+  1. Require separate Fcitx5 profiles per language.
+  2. Rely solely on the LLM (Tier 2) to add Spanish accents.
+  3. Add UTF-8 diacritic folding and accent-insensitive Trie branching in Tier 1, loading curated EN + ES assets together (`"languages": ["en", "es"]`).
+- **Decision:** Option 3:
+  - Added Spanish diacritic folding (`á/é/í/ó/ú/ü/ñ`) in `src/predictor/text_utils.cpp`.
+  - Added accent-insensitive branching in `Trie::search()` (`a→á`, `e→é`, `i→í`, `o→ó`, `u→ú,ü`, `n→ñ`) and `std::max` frequency retention in `Trie::insert()`.
+  - Added `Language::Spanish` and curated assets: `data/dict/es_ES.txt` (576 words), `data/frequency/es_freq.txt`, `data/ngram/es_bigrams.txt` (200 entries), and `data/ngram/es_phrases.txt` (59 entries).
+- **Why / Trade-offs:** Instant (`< 5 ms`), offline, zero battery overhead, and works naturally when switching languages mid-sentence (`manan` → `mañana`, `buenos ` → `días`). Using `std::max` avoids lowering shared word frequencies when two language dictionaries contain the same spelling.
+- **Outcome:** Committed at `ad64544`; verified alongside English data regression tests (`74,648` combined words loaded, 18/18 CTest passing).
+
+---
+
+## ADR-008: Dedicated Intel NPU Loopback Server Over `omarchy-local-ai`
+
+- **Context:** The target laptop has an Intel Core Ultra 7 258V (Lunar Lake) with **Intel NPU 4** (`/dev/accel/accel0`), Intel Arc 140V GPU, and 32 GB RAM. We wanted low-power local generative continuations that other local tools/agents could also reuse.
+- **Options Considered:**
+  1. Reuse Omarchy's built-in `omarchy-local-ai`.
+  2. Run `llama.cpp` / Ollama on the CPU or Intel Arc 140V GPU.
+  3. Run a dedicated lightweight OpenVINO GenAI server on the **Intel NPU 4** exposing standard OpenAI HTTP on `127.0.0.1:11439`.
+- **Decision:** Option 3 — `scripts/npu_autocomplete_server.py` (stdlib `ThreadingHTTPServer`, 0% idle polling, `--idle-unload-seconds`, managed by `systemd --user` with `Nice=5`, `CPUQuota=100%`, `MemoryMax=2000M`).
+- **Why / Trade-offs:**
+  - `omarchy-local-ai` only allowed GPU/accelerator devices (`render`/`kfd`/`cdi-nvidia`/`infiniband`, not `/dev/accel/accel0` NPU), and its only text recipe for `intel-arc-140v` (`inkling-2-mini-llamacpp`) required ~20 GiB load and ~1.27 s TTFT — far too heavy and battery-hungry for keystroke autocomplete.
+  - A dedicated NPU server uses **953 MiB RAM**, serves warm completions in **89–210 ms**, keeps the power-efficient NPU active instead of waking the GPU, and speaks standard OpenAI HTTP (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`) so scripts and local agents can share it.
+- **Outcome:** Live on `127.0.0.1:11439` (`smartcomplete-npu.service`).
+
+---
+
+## ADR-009: Model Selection — `llama-3.2-1b-npu-ov` Over `Qwen2-0.5B-Instruct-int4-ov`
+
+- **Context:** We initially targeted `OpenVINO/Qwen2-0.5B-Instruct-int4-ov` (~380 MB) because of its tiny footprint.
+- **What Happened:** On Lunar Lake NPU 4 (`NPU40XX`, 6 tiles), VPUX compilation failed twice:
+  1. `MultiClusterStrategyAssignment Pass failed: Shape [1, 1, 7, 1], num_clusters = 6` — Qwen2-0.5B's 14 attention heads cannot split cleanly across 6 NPU tiles.
+  2. Even with `NPU_TILES=2`, `Unsupported DynamicDequantizeOp configuration: inElemType=!quant.uniform<u4:f16>` — asymmetric unsigned 4-bit quantization is unsupported on `NPU40XX`.
+- **Decision:** Switch to `llmware/llama-3.2-1b-instruct-npu-ov` (32 query heads / 8 KV heads, **symmetric channel-wise INT4**, `group_size=-1`, `sym=true`), and delete the incompatible Qwen2 weights.
+- **Why / Trade-offs:** Designed specifically for Intel NPU 4 hardware constraints: clean tile divisibility, native symmetric INT4 dequantization, strong bilingual EN/ES quality, and still under 1 GiB RAM at runtime (953 MiB) with **1.08s** warm-cache load time.
+- **Outcome:** Compiles and executes reliably on `/dev/accel/accel0`.
+
+---
+
+## ADR-010: Isolated `uv` Python 3.12 Venv With Intel's AVX2 `openvino-genai` Wheel
+
+- **Context:** Arch's `omarchy/openvino-genai` package ships only `/usr/lib/libopenvino_genai_c.so` (C ABI, no Python module). Even after writing a `ctypes` wrapper (`OpenVinoGenAiC`), `extra/openvino-intel-npu-plugin 2026.4.1-2` threw during `generate()`:
+  ```
+  build/src/plugins/intel_npu/src/plugin/cross-compiled/ANY/util_xarch.cpp:1538:
+  AVX2 support is necessary but it's not enabled!
+  ```
+  Arch compiles the plugin for generic `x86_64` without `-mavx2`, breaking NPU inference even though Core Ultra 7 258V supports AVX2.
+- **Options Considered:**
+  1. Fall back to CPU inference (`p50 = 230 ms`, cold `1.37 s`, higher CPU wakeups/battery use).
+  2. Maintain a custom Arch PKGBUILD compiled with `-mavx2`.
+  3. Provision an isolated Python 3.12 venv via `uv` (`~/.local/share/smartcomplete/venv`) with Intel's official AVX2-enabled PyPI wheel (`openvino-genai`), keeping `OpenVinoGenAiC` as a fallback.
+- **Decision:** Option 3 — implemented in `scripts/npu_autocomplete_server.py` (`OpenVinoGenAiPy` preferred, `OpenVinoGenAiC` fallback), `scripts/smartcomplete-npu.service`, and `scripts/setup-npu-backend.sh`.
+- **Why / Trade-offs:** Reproducible, fast to install (~12 s via `uv`), leaves system Python and Arch packages untouched, and receives upstream Intel OpenVINO updates directly (verified with `openvino-genai==2026.5.1.0`). System packages `intel-npu-driver` and `intel-npu-compiler` are still used for the kernel/Level Zero driver stack; Arch's `openvino`, `openvino-genai`, and `openvino-intel-npu-plugin` (~150 MiB) are no longer required.
+- **Outcome:** Committed at `65077f5`. Eliminated the AVX2 crash completely; real NPU inference runs cleanly (`p50 = 161.7 ms`, `p95 = 297.4 ms`, warm `89.4–210.5 ms`).
+
+---
+
+## ADR-011: Continuation Prompt Wrapper & Chat-Template EOS Stopping
+
+- **Context:** `Llama-3.2-1B-Instruct` is chat-tuned. Raw `/v1/completions` strings with the default chat template produced conversational replies (`"It seems like you're excited to see me."`). We compared four strategies directly on the NPU:
+  1. **Raw (chat template on):** chatty replies, `157–607 ms`.
+  2. **Raw (`apply_chat_template=False`, trailing space stripped):** natural continuations, but consistently **`230 ms`** (ran until hitting `max_new_tokens=8` every time) and occasionally drifted languages on short 2-word prompts.
+  3. **Few-shot / Llama-3 system header:** slower (`210–250 ms`) and echoed or drifted.
+  4. **Concise `PLAIN_CONT` wrapper** (`Continue this phrase with the next 1-3 words only (same language, no quotes):\n<context>`) with chat template on + echo stripping: **`86.6–205.7 ms`** and accurate EN/ES continuations.
+- **Decision:** Use the concise `PLAIN_CONT` wrapper inside `InferenceBackend.complete()` (with left-trimming to keep prompts safely under `MAX_PROMPT_LEN=128`) plus `_clean_continuation()` to strip surrounding quotes or echoed prefixes. Add `_raw_generate()` so `/v1/chat/completions` stays unwrapped.
+- **Why / Trade-offs:** Because the instruct model recognizes the short prompt, it emits its end-of-turn token (`<|eot_id|>`) immediately after 1–3 words instead of generating all `max_new_tokens`. Fewer tokens generated = **lower latency AND lower battery draw**.
+- **Outcome:** Committed at `65077f5`. Live benchmark:
+  - `'I will see you '` → `'there'` (`89.4 ms` warm)
+  - `'Looking forward to '` → `'the holiday'` (`113.9 ms` warm)
+  - `'Buenos días, ¿cómo '` → `'estás?'` (`138.7 ms` warm)
+  - `'Nos vemos '` → `'todos los días'` (`210.5 ms` warm)
+  - `/v1/chat/completions`: `"Reply with one word: pong"` → `"Pong"`
