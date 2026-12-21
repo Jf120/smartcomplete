@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import os
+import re
 import signal
 import sys
 import threading
@@ -64,21 +66,117 @@ def _clean_continuation(text: str, prompt: str) -> str:
     return f" {cleaned}" if cleaned and not prompt.endswith(" ") and not cleaned[0] in ".,;:!?)']\"”’" else cleaned
 
 
-def _mock_complete(prompt: str) -> str:
+def _mock_complete(prompt: str) -> tuple[str, float]:
     low = prompt.lower().strip()
+    if "__low_conf__" in low:
+        return " maybe something", 0.05
+    if "__wrong_lang_es__" in low:
+        return " the quick brown", 0.45
+    if "__wrong_lang_en__" in low:
+        return " mañana temprano", 0.45
+    if "__chatty__" in low:
+        return "It seems like you're excited", 0.60
     if any(tok in low for tok in ("mañana", "manana", "hola", "gracias", "buenos", "vamos", "estás", "como")):
         if low.endswith("buenos"):
-            return " días amigos"
+            return " días amigos", 0.72
         if low.endswith("muchas"):
-            return " gracias por"
-        return " mañana temprano"
+            return " gracias por", 0.78
+        return " mañana temprano", 0.68
     if low.endswith("see you"):
-        return " tomorrow morning"
+        return " tomorrow morning", 0.74
     if low.endswith("looking forward"):
-        return " to hearing from"
+        return " to hearing from", 0.71
     if low.endswith("thank you"):
-        return " for your help"
-    return " right now"
+        return " for your help", 0.76
+    return " right now", 0.65
+
+
+_WORD_RE = re.compile(r"[a-záéíóúüñ']+", re.IGNORECASE)
+_ES_CHARS = set("áéíóúüñ¿¡")
+_ES_STOPWORDS = {
+    "el", "la", "los", "las", "de", "del", "en", "por", "para", "que", "qué", "con",
+    "una", "un", "es", "está", "estás", "estoy", "nos", "vemos", "gracias", "buenos",
+    "buenas", "mañana", "también", "pero", "porque", "como", "cómo", "hola", "muy",
+    "todo", "vamos", "quiero", "necesito", "muchas", "mucho", "avísame", "si", "tengo",
+    "puedo",
+}
+_ES_STRONG = {
+    "hola", "gracias", "buenos", "buenas", "mañana", "también", "vamos", "estoy",
+    "estás", "avísame", "muchas", "porque",
+}
+_EN_STOPWORDS = {
+    "the", "and", "with", "for", "you", "your", "that", "this", "have", "will", "would",
+    "could", "should", "from", "they", "them", "what", "when", "where", "thank", "thanks",
+    "looking", "forward", "see", "please", "sorry", "just", "about", "into", "over",
+    "after", "before", "because", "really", "maybe", "tomorrow", "hello",
+}
+_EN_STRONG = {
+    "the", "thank", "thanks", "looking", "forward", "would", "could", "should",
+    "tomorrow", "please", "sorry",
+}
+_EN_ONLY_OUT = {
+    "the", "and", "with", "your", "would", "could", "should", "because", "about",
+    "that", "this", "from", "they", "them", "have", "will", "you", "are", "for", "not", "but",
+}
+_ES_ONLY_OUT = {
+    "gracias", "mañana", "también", "buenos", "buenas", "porque", "estás", "estoy",
+    "vamos", "para", "pero", "los", "las", "una", "del",
+}
+_CHATTY_PREFIXES = (
+    "it seems", "i'm sorry", "i cannot", "as an ai", "no hay problema", "claro, aquí",
+    "sure, here", "here's ", "here is ",
+)
+
+
+def detect_language_hint(text: str) -> str:
+    """Lightweight trailing-context language detector ('en', 'es', or 'ambiguous')."""
+    words = [w.lower() for w in _WORD_RE.findall(text)][-8:]
+    if not words:
+        return "ambiguous"
+    has_es_char = any(ch in _ES_CHARS for w in words for ch in w)
+    es_hits = sum(1 for w in words if w in _ES_STOPWORDS)
+    en_hits = sum(1 for w in words if w in _EN_STOPWORDS)
+    es_strong = any(w in _ES_STRONG for w in words)
+    en_strong = any(w in _EN_STRONG for w in words)
+
+    if (has_es_char or es_hits >= 2 or es_strong) and en_hits <= es_hits:
+        return "es"
+    if (en_hits >= 2 or en_strong) and es_hits <= en_hits and not has_es_char:
+        return "en"
+    if es_hits > en_hits:
+        return "es"
+    if en_hits > es_hits:
+        return "en"
+    return "ambiguous"
+
+
+def _is_chatty_meta(completion: str) -> bool:
+    low = completion.strip().lower()
+    return any(low.startswith(p) for p in _CHATTY_PREFIXES)
+
+
+def passes_language_filter(prompt: str, completion: str, confidence: float | None) -> bool:
+    if not completion.strip():
+        return True
+    if confidence is not None and confidence >= 0.75:
+        return True
+    lang = detect_language_hint(prompt)
+    if lang == "ambiguous":
+        return True
+    out_words = [w.lower() for w in _WORD_RE.findall(completion)]
+    if not out_words:
+        return True
+    has_es_char = any(ch in _ES_CHARS for w in out_words for ch in w)
+    if lang == "es":
+        has_en_only = any(w in _EN_ONLY_OUT for w in out_words)
+        has_es_marker = has_es_char or any(w in _ES_STOPWORDS for w in out_words)
+        if has_en_only and not has_es_marker:
+            return False
+    elif lang == "en":
+        has_es_only = has_es_char or any(w in _ES_ONLY_OUT for w in out_words)
+        if has_es_only:
+            return False
+    return True
 
 
 class OpenVinoGenAiPy:
@@ -113,16 +211,28 @@ class OpenVinoGenAiPy:
         max_tokens: int,
         temperature: float,
         apply_chat_template: bool = True,
-    ) -> str:
+        repetition_penalty: float = 1.0,
+    ) -> tuple[str, float | None]:
         cfg = self._ov_genai.GenerationConfig()
         cfg.max_new_tokens = int(max_tokens)
         do_sample = temperature > 0.0
         cfg.do_sample = do_sample
         if do_sample:
             cfg.temperature = float(temperature)
+        if repetition_penalty != 1.0 and hasattr(cfg, "repetition_penalty"):
+            cfg.repetition_penalty = float(repetition_penalty)
         if hasattr(cfg, "apply_chat_template"):
             cfg.apply_chat_template = apply_chat_template
-        return str(pipe.generate(prompt, cfg))
+        if hasattr(cfg, "logprobs"):
+            cfg.logprobs = 1
+        res = pipe.generate([prompt], cfg)
+        text = str(res.texts[0]) if getattr(res, "texts", None) else str(res)
+        conf: float | None = None
+        scores = getattr(res, "scores", None)
+        if scores:
+            est_tokens = max(1, len(text.split()) + 1)
+            conf = max(0.0, min(1.0, math.exp(float(scores[0]) / est_tokens)))
+        return text, conf
 
 
 class OpenVinoGenAiC:
@@ -214,8 +324,9 @@ class OpenVinoGenAiC:
         max_tokens: int,
         temperature: float,
         apply_chat_template: bool = True,
-    ) -> str:
-        del apply_chat_template  # C API wrapper uses default template behavior
+        repetition_penalty: float = 1.0,
+    ) -> tuple[str, float | None]:
+        del apply_chat_template, repetition_penalty  # C API wrapper uses default behavior
         cfg = ctypes.c_void_p()
         res = ctypes.c_void_p()
         try:
@@ -250,7 +361,7 @@ class OpenVinoGenAiC:
             rc = self.lib.ov_genai_decoded_results_get_string(res, buf, ctypes.byref(size))
             if rc != 0:
                 raise RuntimeError(f"ov_genai_decoded_results_get_string(copy) failed: {rc}")
-            return buf.value.decode("utf-8", errors="replace")
+            return buf.value.decode("utf-8", errors="replace"), None
         finally:
             if res.value:
                 self.lib.ov_genai_decoded_results_free(res)
@@ -269,6 +380,9 @@ class InferenceBackend:
         cache_dir: str,
         idle_unload_seconds: int,
         mock: bool,
+        min_confidence: float = 0.15,
+        language_filter: bool = True,
+        prompt_mode: str = "instruct",
     ) -> None:
         self.model_dir = model_dir
         self.model_name = model_name
@@ -278,6 +392,9 @@ class InferenceBackend:
         self.cache_dir = cache_dir
         self.idle_unload_seconds = max(0, idle_unload_seconds)
         self.mock = mock
+        self.min_confidence = max(0.0, min(1.0, float(min_confidence)))
+        self.language_filter = bool(language_filter)
+        self.prompt_mode = prompt_mode
 
         self._lock = threading.Lock()
         self._ov: OpenVinoGenAiPy | OpenVinoGenAiC | None = None
@@ -378,34 +495,75 @@ class InferenceBackend:
         temperature: float,
         stops: list[str] | None,
         apply_chat_template: bool = True,
-    ) -> str:
+        repetition_penalty: float = 1.0,
+    ) -> tuple[str, float | None]:
         with self._lock:
             self._ensure_loaded_locked()
             self._last_used = time.monotonic()
             assert self._ov is not None and self._pipe is not None
-            result = self._ov.generate(
+            result, conf = self._ov.generate(
                 self._pipe,
                 prompt=prompt,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 apply_chat_template=apply_chat_template,
+                repetition_penalty=repetition_penalty,
             )
-            return self._apply_stops(result, stops)
+            return self._apply_stops(result, stops), conf
 
-    def complete(self, prompt: str, max_tokens: int, temperature: float, stops: list[str] | None) -> str:
+    def _filter_completion(
+        self,
+        prompt: str,
+        text: str,
+        conf: float | None,
+    ) -> tuple[str, str | None]:
+        if not text.strip():
+            return "", None
+        if _is_chatty_meta(text):
+            return "", "chatty_meta"
+        if self.min_confidence > 0.0 and conf is not None and conf < self.min_confidence:
+            return "", "low_confidence"
+        if self.language_filter and not passes_language_filter(prompt, text, conf):
+            return "", "language_mismatch"
+        return text, None
+
+    def complete(
+        self,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        stops: list[str] | None,
+    ) -> tuple[str, float | None, str | None]:
         max_tokens = max(1, min(int(max_tokens), 256))
         if self.mock:
-            return self._apply_stops(_mock_complete(prompt), stops)
+            raw, conf = _mock_complete(prompt)
+            text = self._apply_stops(raw, stops)
+            filtered, reason = self._filter_completion(prompt, text, conf)
+            return filtered, conf, reason
 
-        wrapped = _wrap_continuation_prompt(prompt)
-        raw = self._raw_generate(
-            wrapped,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            stops=stops,
-            apply_chat_template=True,
-        )
-        return _clean_continuation(raw, prompt)
+        if self.prompt_mode == "raw":
+            raw, conf = self._raw_generate(
+                prompt.rstrip(),
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stops=stops,
+                apply_chat_template=False,
+                repetition_penalty=1.1,
+            )
+            cleaned = _clean_continuation(raw, prompt)
+        else:
+            wrapped = _wrap_continuation_prompt(prompt)
+            raw, conf = self._raw_generate(
+                wrapped,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stops=stops,
+                apply_chat_template=True,
+                repetition_penalty=1.1,
+            )
+            cleaned = _clean_continuation(raw, prompt)
+        filtered, reason = self._filter_completion(prompt, cleaned, conf)
+        return filtered, conf, reason
 
     def chat(self, messages: list[dict[str, Any]], max_tokens: int, temperature: float) -> str:
         max_tokens = max(1, min(int(max_tokens), 512))
@@ -427,13 +585,14 @@ class InferenceBackend:
                 lines.append(f"{role}: {content}")
         lines.append("Assistant:")
         prompt = "\n".join(lines)
-        return self._raw_generate(
+        text, _ = self._raw_generate(
             prompt,
             max_tokens=max_tokens,
             temperature=temperature,
             stops=["\nUser:"],
             apply_chat_template=True,
         )
+        return text
 
 
 def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
@@ -485,6 +644,9 @@ def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
                         "backend": backend.backend_impl,
                         "model": backend.model_name,
                         "loaded": backend.is_loaded(),
+                        "min_confidence": backend.min_confidence,
+                        "language_filter": backend.language_filter,
+                        "prompt_mode": backend.prompt_mode,
                     },
                 )
                 return
@@ -525,17 +687,21 @@ def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
                     else:
                         stops = None
 
-                    text = backend.complete(prompt, max_tokens=max_tokens, temperature=temperature, stops=stops)
-                    self._send_json(
-                        200,
-                        {
-                            "id": f"cmpl-sc-{now}",
-                            "object": "text_completion",
-                            "created": now,
-                            "model": backend.model_name,
-                            "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
-                        },
+                    text, conf, reason = backend.complete(
+                        prompt, max_tokens=max_tokens, temperature=temperature, stops=stops
                     )
+                    resp_obj: dict[str, Any] = {
+                        "id": f"cmpl-sc-{now}",
+                        "object": "text_completion",
+                        "created": now,
+                        "model": backend.model_name,
+                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                    }
+                    if conf is not None:
+                        resp_obj["confidence"] = round(conf, 3)
+                    if reason is not None:
+                        resp_obj["filtered_reason"] = reason
+                    self._send_json(200, resp_obj)
                     return
 
                 if path == "/v1/chat/completions":
@@ -598,6 +764,24 @@ def parse_args() -> argparse.Namespace:
         help="Unload model after N idle seconds to save RAM/power (0 = keep loaded).",
     )
     parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=float(os.environ.get("SMARTCOMPLETE_NPU_MIN_CONFIDENCE", "0.15")),
+        help="Drop completions below this approx. per-token confidence (0.0 disables).",
+    )
+    parser.add_argument(
+        "--language-filter",
+        default=os.environ.get("SMARTCOMPLETE_NPU_LANGUAGE_FILTER", "on"),
+        choices=["on", "off"],
+        help="Reject obvious EN/ES language drift on clear prompts.",
+    )
+    parser.add_argument(
+        "--prompt-mode",
+        default=os.environ.get("SMARTCOMPLETE_NPU_PROMPT_MODE", "instruct"),
+        choices=["instruct", "raw"],
+        help="Use 'instruct' wrapper (for -Instruct models) or 'raw' (for base models).",
+    )
+    parser.add_argument(
         "--mock", action="store_true", help="Run without OpenVINO weights (for tests/smoke checks)."
     )
     return parser.parse_args()
@@ -612,6 +796,9 @@ def main() -> int:
         cache_dir=args.cache_dir,
         idle_unload_seconds=args.idle_unload_seconds,
         mock=args.mock,
+        min_confidence=args.min_confidence,
+        language_filter=(args.language_filter == "on"),
+        prompt_mode=args.prompt_mode,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
     server.daemon_threads = True

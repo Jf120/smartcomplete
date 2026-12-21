@@ -38,28 +38,46 @@ def main() -> int:
         health = wait_health(port)
         assert health["status"] == "ok", health
         assert health["device"] == "MOCK", health
+        assert "min_confidence" in health, health
+        assert health["language_filter"] is True, health
+        assert health["prompt_mode"] == "instruct", health
 
         with OPENER.open(f"http://127.0.0.1:{port}/v1/models", timeout=2) as resp:
             models = json.loads(resp.read().decode("utf-8"))
         assert models["object"] == "list" and len(models["data"]) == 1, models
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/completions",
-            data=json.dumps({"prompt": "I will see you", "max_tokens": 8}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with OPENER.open(req, timeout=2) as resp:
-            cmpl = json.loads(resp.read().decode("utf-8"))
-        assert cmpl["choices"][0]["text"].strip() == "tomorrow morning", cmpl
+        def post_cmpl(prompt: str) -> dict:
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/completions",
+                data=json.dumps({"prompt": prompt, "max_tokens": 8}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with OPENER.open(r, timeout=2) as resp:
+                return json.loads(resp.read().decode("utf-8"))
 
-        es_req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/completions",
-            data=json.dumps({"prompt": "Buenos", "max_tokens": 8}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with OPENER.open(es_req, timeout=2) as resp:
-            es_cmpl = json.loads(resp.read().decode("utf-8"))
+        cmpl = post_cmpl("I will see you")
+        assert cmpl["choices"][0]["text"].strip() == "tomorrow morning", cmpl
+        assert cmpl.get("confidence", 0.0) >= 0.5, cmpl
+
+        es_cmpl = post_cmpl("Buenos")
         assert "días" in es_cmpl["choices"][0]["text"], es_cmpl
+
+        # Phase 5B-1: confidence gating, language filter, and chatty meta filter.
+        low = post_cmpl("I will see you __low_conf__")
+        assert low["choices"][0]["text"] == "", low
+        assert low.get("filtered_reason") == "low_confidence", low
+
+        drift_es = post_cmpl("Muchas gracias por __wrong_lang_es__")
+        assert drift_es["choices"][0]["text"] == "", drift_es
+        assert drift_es.get("filtered_reason") == "language_mismatch", drift_es
+
+        drift_en = post_cmpl("Thank you so much for __wrong_lang_en__")
+        assert drift_en["choices"][0]["text"] == "", drift_en
+        assert drift_en.get("filtered_reason") == "language_mismatch", drift_en
+
+        chatty = post_cmpl("I will see you __chatty__")
+        assert chatty["choices"][0]["text"] == "", chatty
+        assert chatty.get("filtered_reason") == "chatty_meta", chatty
 
         chat_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
