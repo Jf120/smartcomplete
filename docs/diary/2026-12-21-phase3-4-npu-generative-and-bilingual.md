@@ -67,3 +67,28 @@ Following the Phase 2 XCompose fix (`9ec8889`), live testing revealed three UX/c
   - `~/.config/fcitx5/config` → empty `[Hotkey/AltTriggerKeys]`, `ActiveByDefault=True`
   - `~/.XCompose` → `<Multi_key> <space> <n> : "Jorge Flores Hammond"`
 - **Pending user action:** Run `sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service` for the C++ updates, and run `./scripts/setup-npu-backend.sh` when ready to install OpenVINO NPU packages + download `Qwen2-0.5B-Instruct-int4-ov` (~380 MB) and benchmark real NPU p50/p95 latency.
+
+## Live Intel NPU 4 Bring-Up & Benchmarks
+
+- **Model switch (`Qwen2-0.5B-Instruct-int4-ov` → `llmware/llama-3.2-1b-instruct-npu-ov`):**
+  - `Qwen2-0.5B-Instruct-int4-ov` failed VPUX compilation on Lunar Lake NPU 4 (`NPU40XX`, 6 tiles): 14 attention heads failed `MultiClusterStrategyAssignment`, and asymmetric `u4:f16` `DynamicDequantizeOp` is unsupported on `NPU40XX`.
+  - Switched to `llmware/llama-3.2-1b-instruct-npu-ov` (32 query / 8 KV heads, symmetric channel-wise INT4 `group_size=-1`, `sym=true`). Compiled & loaded cleanly on NPU (`~4.4s` warm cache load).
+- **Arch non-AVX2 `openvino-intel-npu-plugin` blocker & fix:**
+  - Arch's `omarchy/openvino-genai` ships only `/usr/lib/libopenvino_genai_c.so` (C API, no Python bindings), and `extra/openvino-intel-npu-plugin 2026.4.1-2` is compiled without `-mavx2`, throwing during `generate()`:
+    `build/src/plugins/intel_npu/src/plugin/cross-compiled/ANY/util_xarch.cpp:1538: AVX2 support is necessary but it's not enabled!`
+  - Fixed by provisioning an isolated Python 3.12 venv via `uv` (`~/.local/share/smartcomplete/venv`) with Intel's official AVX2-enabled PyPI wheel (`openvino-genai==2026.5.1.0`). Added `OpenVinoGenAiPy` (preferred when importable) with `OpenVinoGenAiC` fallback in `scripts/npu_autocomplete_server.py`, and updated `scripts/smartcomplete-npu.service` (`MemoryMax=2000M`) and `scripts/setup-npu-backend.sh`.
+- **Continuation prompt tuning:**
+  - Raw instruct prompts produced chatty replies; a concise wrapper (`Continue this phrase with the next 1-3 words only (same language, no quotes):\n...`) with chat-template EOS stopping + prefix-echo stripping delivered fast, accurate EN/ES continuations while keeping `/v1/chat/completions` unwrapped via `_raw_generate()`.
+- **Measured live Intel NPU 4 metrics (`smartcomplete-npu.service`, `127.0.0.1:11439`):**
+  - `/health`: `{"status": "ok", "device": "NPU", "backend": "openvino_genai_py", "model": "llama-3.2-1b-npu-ov", "loaded": true}`
+  - **Latency (12 synthetic EN/ES prompts, `max_tokens=10`):** `p50 = 161.7 ms`, `p95 = 297.4 ms` (warm range `89.4–210.5 ms`; cold first call `297.4 ms`).
+  - **Memory (`systemd` cgroup):** `MemoryCurrent = 953 MiB` (`999,206,912` bytes), `MemoryPeak = 953 MiB` (`999,235,584` bytes).
+  - **Sample synthetic continuations:**
+    - `'I will see you '` → `'there'` (`89.4 ms` warm)
+    - `'Thank you so much for '` → `'helping you'` (`140.4 ms` warm)
+    - `'Looking forward to '` → `'the holiday'` (`113.9 ms` warm)
+    - `'Nos vemos '` → `'todos los días'` (`210.5 ms` warm)
+    - `'Muchas gracias por '` → `'su tiempo y su experiencia'` (`184.3 ms` warm)
+    - `'Buenos días, ¿cómo '` → `'estás?'` (`138.7 ms` warm)
+  - **`/v1/chat/completions` smoke test:** `"Reply with one word: pong"` → `"Pong"`.
+- **CTest verification:** **18/18 passed (100%) in 8.00 sec**.

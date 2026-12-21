@@ -4,7 +4,7 @@
 
 Evolve this fork of `ekremx25/smartcomplete` into a **Hex Keyboard–style**, system-wide predictive autocomplete engine for Arch Linux / Omarchy (Wayland + Hyprland + Fcitx5):
 - **Tier 1 (instant, < 5 ms):** Bilingual EN/ES C++ trie (accent-insensitive matching on a US keyboard), typo map, bigrams, phrases, grammar rules, and fast personal learning.
-- **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`OpenVINO/Qwen2-0.5B-Instruct-int4-ov`, ~380 MB INT4) on `127.0.0.1:11439` for 1–3 word continuations (and reusable by other local agents/tools via OpenAI-compatible HTTP).
+- **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`llmware/llama-3.2-1b-instruct-npu-ov`, symmetric INT4) on `127.0.0.1:11439` for 1–3 word continuations (and reusable by other local agents/tools via OpenAI-compatible HTTP).
 
 Full architecture and roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
 Engineering diary:
@@ -21,7 +21,8 @@ Engineering diary:
 - **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
 - **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
 - **Current branch:** `feat/phase3-4-npu-bilingual` (bug fixes + Phase 3 generative Tier 2 + Intel NPU server scripts + Phase 4 bilingual EN/ES Tier 1; not pushed yet).
-- **Verified status:** `ctest --test-dir build --output-on-failure` → **18/18 passed (100%) in 7.96 sec**.
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **18/18 passed (100%) in 8.00 sec**.
+- **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-npu-ov"`, `p50=161.7 ms`, `p95=297.4 ms`, `MemoryCurrent=953 MiB`).
 
 ## What Is Done
 
@@ -37,9 +38,12 @@ Engineering diary:
    - `Super` shortcuts now flush & pass through alongside `Ctrl`/`Alt`.
    - Blocklist prefix matching now requires pattern length `>= 4` (so `"st"` doesn't block `"steam"`/`"studio"`).
    - Added `LINUXCOMPLETE_DEBUG=1` once-per-IC bypass logging.
-2. **Phase 3 — Generative Tier 2 + Intel NPU OpenVINO server:**
+2. **Phase 3 — Generative Tier 2 + Intel NPU OpenVINO server (LIVE on Lunar Lake NPU 4):**
    - `AiReranker` / `AsyncAiReranker` support `ai_mode: "generate"` and `ai_max_words: 3` via `/v1/completions` (progressive 1–3 word continuations, cached & deduplicated ahead of Tier 1, even with 0 Tier 1 hits).
-   - Added `scripts/npu_autocomplete_server.py` (OpenAI-compatible `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` on `127.0.0.1:11439`, NPU-first with CPU fallback, `--idle-unload-seconds`, 0% idle polling, `--mock` mode), `scripts/smartcomplete-npu.service`, and `scripts/setup-npu-backend.sh`.
+   - Added `scripts/npu_autocomplete_server.py` (OpenAI-compatible `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` on `127.0.0.1:11439`, prefers Intel's AVX2 Python `openvino_genai` wheel with `libopenvino_genai_c.so` fallback, concise continuation prompt wrapper + echo cleanup, `--idle-unload-seconds`, 0% idle polling, `--mock` mode), `scripts/smartcomplete-npu.service`, and `scripts/setup-npu-backend.sh`.
+   - Model: `llmware/llama-3.2-1b-instruct-npu-ov` (symmetric channel-wise INT4; `Qwen2-0.5B-Instruct-int4-ov` was incompatible with NPU 4's 6 tiles & asymmetric `u4` dequantization).
+   - Arch workaround: `extra/openvino-intel-npu-plugin` is compiled without `-mavx2` (`util_xarch.cpp:1538`), so `setup-npu-backend.sh` provisions an isolated `uv` Python 3.12 venv (`~/.local/share/smartcomplete/venv`) with Intel's official `openvino-genai` PyPI wheel (`2026.5.1.0`).
+   - Live metrics: `p50 = 161.7 ms`, `p95 = 297.4 ms` (warm `89.4–210.5 ms`), `953 MiB` RAM, `/v1/chat/completions` verified.
    - Why not `omarchy-local-ai`? Its catalog only ships large Vulkan GPU recipes (e.g. `inkling-2-mini-llamacpp`, ~20 GiB load on Arc 140V) with no tiny NPU autocomplete model. Exposing standard OpenAI HTTP on `127.0.0.1:11439` keeps battery use minimal while letting other local scripts/agents reuse it.
 3. **Phase 4 — Bilingual EN/ES Tier 1:**
    - Accent-insensitive UTF-8 folding (`á/é/í/ó/ú/ü/ñ`) in `text_utils.cpp` and `Trie::search()`, plus `std::max` frequency retention in `Trie::insert()`.
@@ -60,7 +64,7 @@ sudo cmake --install build
 systemctl --user restart omarchy-fcitx5.service
 ```
 
-To enable the battery-friendly Intel NPU local model (downloads ~380 MB INT4 `OpenVINO/Qwen2-0.5B-Instruct-int4-ov` and benchmarks real p50/p95 latency):
+To enable/reinstall the battery-friendly Intel NPU local model (`llmware/llama-3.2-1b-instruct-npu-ov` via `uv` Python 3.12 + Intel's AVX2 `openvino-genai` wheel):
 ```bash
 ~/Documents/projects/smartcomplete/scripts/setup-npu-backend.sh
 ```
@@ -74,5 +78,5 @@ To enable the battery-friendly Intel NPU local model (downloads ~380 MB INT4 `Op
 ## Next Steps (Continue Here)
 
 1. Run `sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service` and test live in Firefox/Omamail (EN + ES accent-insensitive completion + `Shift+CapsLock` accents + `<Multi_key> <space> <n>`).
-2. Run `./scripts/setup-npu-backend.sh` to install OpenVINO GenAI + Intel NPU driver, benchmark real Lunar Lake NPU p50/p95 latency & idle RAM/power, and record measurements in `docs/diary/`.
-3. Enable generative mode in `~/.config/linuxcomplete/linuxcomplete.conf` (`ai_rerank_enabled: true`, `ai_mode: "generate"`, `ai_api_base: "http://127.0.0.1:11439/v1"`), test live, merge branches to `main`, and push when ready.
+2. Enable generative mode in `~/.config/linuxcomplete/linuxcomplete.conf` (`languages: ["en", "es"]`, `ai_rerank_enabled: true`, `ai_mode: "generate"`, `ai_max_words: 3`, `ai_model: "llama-3.2-1b-npu-ov"`, `ai_api_base: "http://127.0.0.1:11439/v1"`), restart `omarchy-fcitx5.service`, and test live against the running `smartcomplete-npu.service`.
+3. Merge branches to `main` and push when approved.

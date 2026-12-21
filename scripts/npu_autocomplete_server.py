@@ -26,13 +26,42 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_MODEL_NAME = "qwen2-0.5b-instruct-int4-ov"
+DEFAULT_MODEL_NAME = "llama-3.2-1b-npu-ov"
 DEFAULT_MODEL_DIR = str(
-    Path.home() / ".local" / "share" / "smartcomplete" / "models" / "qwen2-0.5b-int4-ov"
+    Path.home() / ".local" / "share" / "smartcomplete" / "models" / "llama-3.2-1b-npu-ov"
 )
 DEFAULT_CACHE_DIR = str(
     Path.home() / ".cache" / "smartcomplete" / "openvino-npu-cache"
 )
+CONTINUATION_PREFIX = (
+    "Continue this phrase with the next 1-3 words only (same language, no quotes):\n"
+)
+# Keep wrapped prompts comfortably below NPU MAX_PROMPT_LEN=128 tokens.
+MAX_CONTINUATION_CONTEXT_CHARS = 220
+
+
+def _wrap_continuation_prompt(prompt: str) -> str:
+    ctx = prompt
+    if len(ctx) > MAX_CONTINUATION_CONTEXT_CHARS:
+        ctx = ctx[-MAX_CONTINUATION_CONTEXT_CHARS:]
+        # Avoid starting mid-word when trimming from the left.
+        sp = ctx.find(" ")
+        if 0 < sp < len(ctx) - 1:
+            ctx = ctx[sp + 1 :]
+    return f"{CONTINUATION_PREFIX}{ctx}"
+
+
+def _clean_continuation(text: str, prompt: str) -> str:
+    cleaned = text.strip()
+    if len(cleaned) >= 2 and cleaned[0] in ('"', "'", "“", "‘") and cleaned[-1] in ('"', "'", "”", "’"):
+        cleaned = cleaned[1:-1].strip()
+    # Strip echoed prompt prefix (case-insensitive) if the instruct model repeats it.
+    prompt_stripped = prompt.strip()
+    if prompt_stripped and cleaned.lower().startswith(prompt_stripped.lower()):
+        cleaned = cleaned[len(prompt_stripped) :].lstrip(" ,:;-\t")
+    if cleaned and prompt.endswith(" ") and not cleaned.startswith(" "):
+        return cleaned
+    return f" {cleaned}" if cleaned and not prompt.endswith(" ") and not cleaned[0] in ".,;:!?)']\"”’" else cleaned
 
 
 def _mock_complete(prompt: str) -> str:
@@ -50,6 +79,50 @@ def _mock_complete(prompt: str) -> str:
     if low.endswith("thank you"):
         return " for your help"
     return " right now"
+
+
+class OpenVinoGenAiPy:
+    """Native Python wrapper around Intel's openvino-genai wheel (AVX2-enabled NPU plugin)."""
+
+    def __init__(self) -> None:
+        import openvino_genai as ov_genai  # type: ignore[import-not-found]
+
+        self._ov_genai = ov_genai
+
+    def create_pipeline(self, model_dir: str, device: str, cache_dir: str) -> Any:
+        if device == "NPU":
+            try:
+                return self._ov_genai.LLMPipeline(
+                    model_dir,
+                    "NPU",
+                    CACHE_DIR=cache_dir,
+                    MAX_PROMPT_LEN=128,
+                    MIN_RESPONSE_LEN=16,
+                )
+            except Exception:  # noqa: BLE001
+                return self._ov_genai.LLMPipeline(model_dir, "NPU", CACHE_DIR=cache_dir)
+        return self._ov_genai.LLMPipeline(model_dir, device)
+
+    def free_pipeline(self, pipe: Any) -> None:
+        del pipe
+
+    def generate(
+        self,
+        pipe: Any,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        apply_chat_template: bool = True,
+    ) -> str:
+        cfg = self._ov_genai.GenerationConfig()
+        cfg.max_new_tokens = int(max_tokens)
+        do_sample = temperature > 0.0
+        cfg.do_sample = do_sample
+        if do_sample:
+            cfg.temperature = float(temperature)
+        if hasattr(cfg, "apply_chat_template"):
+            cfg.apply_chat_template = apply_chat_template
+        return str(pipe.generate(prompt, cfg))
 
 
 class OpenVinoGenAiC:
@@ -140,7 +213,9 @@ class OpenVinoGenAiC:
         prompt: str,
         max_tokens: int,
         temperature: float,
+        apply_chat_template: bool = True,
     ) -> str:
+        del apply_chat_template  # C API wrapper uses default template behavior
         cfg = ctypes.c_void_p()
         res = ctypes.c_void_p()
         try:
@@ -184,7 +259,7 @@ class OpenVinoGenAiC:
 
 
 class InferenceBackend:
-    """Thread-safe wrapper around OpenVINO GenAI C API with NPU-first selection."""
+    """Thread-safe wrapper around OpenVINO GenAI (Python wheel preferred, C API fallback)."""
 
     def __init__(
         self,
@@ -199,13 +274,14 @@ class InferenceBackend:
         self.model_name = model_name
         self.requested_device = device.upper()
         self.active_device = "MOCK" if mock else self.requested_device
+        self.backend_impl = "mock" if mock else "uninitialized"
         self.cache_dir = cache_dir
         self.idle_unload_seconds = max(0, idle_unload_seconds)
         self.mock = mock
 
         self._lock = threading.Lock()
-        self._ov: OpenVinoGenAiC | None = None
-        self._pipe: ctypes.c_void_p | None = None
+        self._ov: OpenVinoGenAiPy | OpenVinoGenAiC | None = None
+        self._pipe: Any = None
         self._last_used = time.monotonic()
         self._stop_event = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -247,7 +323,12 @@ class InferenceBackend:
         if self.mock or self._pipe is not None:
             return
         if self._ov is None:
-            self._ov = OpenVinoGenAiC()
+            try:
+                self._ov = OpenVinoGenAiPy()
+                self.backend_impl = "openvino_genai_py"
+            except ImportError:
+                self._ov = OpenVinoGenAiC()
+                self.backend_impl = "openvino_genai_c"
 
         Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
         candidates = (
@@ -290,11 +371,14 @@ class InferenceBackend:
                 cut = idx
         return text[:cut]
 
-    def complete(self, prompt: str, max_tokens: int, temperature: float, stops: list[str] | None) -> str:
-        max_tokens = max(1, min(int(max_tokens), 256))
-        if self.mock:
-            return self._apply_stops(_mock_complete(prompt), stops)
-
+    def _raw_generate(
+        self,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        stops: list[str] | None,
+        apply_chat_template: bool = True,
+    ) -> str:
         with self._lock:
             self._ensure_loaded_locked()
             self._last_used = time.monotonic()
@@ -304,8 +388,24 @@ class InferenceBackend:
                 prompt=prompt,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                apply_chat_template=apply_chat_template,
             )
             return self._apply_stops(result, stops)
+
+    def complete(self, prompt: str, max_tokens: int, temperature: float, stops: list[str] | None) -> str:
+        max_tokens = max(1, min(int(max_tokens), 256))
+        if self.mock:
+            return self._apply_stops(_mock_complete(prompt), stops)
+
+        wrapped = _wrap_continuation_prompt(prompt)
+        raw = self._raw_generate(
+            wrapped,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stops=stops,
+            apply_chat_template=True,
+        )
+        return _clean_continuation(raw, prompt)
 
     def chat(self, messages: list[dict[str, Any]], max_tokens: int, temperature: float) -> str:
         max_tokens = max(1, min(int(max_tokens), 512))
@@ -327,7 +427,13 @@ class InferenceBackend:
                 lines.append(f"{role}: {content}")
         lines.append("Assistant:")
         prompt = "\n".join(lines)
-        return self.complete(prompt, max_tokens=max_tokens, temperature=temperature, stops=["\nUser:"])
+        return self._raw_generate(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stops=["\nUser:"],
+            apply_chat_template=True,
+        )
 
 
 def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
@@ -376,6 +482,7 @@ def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
                     {
                         "status": "ok",
                         "device": backend.active_device,
+                        "backend": backend.backend_impl,
                         "model": backend.model_name,
                         "loaded": backend.is_loaded(),
                     },

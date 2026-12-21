@@ -5,22 +5,31 @@ set -euo pipefail
 # (and any other local tool/agent that speaks OpenAI HTTP on 127.0.0.1:11439).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODEL_REPO="${SMARTCOMPLETE_NPU_HF_REPO:-OpenVINO/Qwen2-0.5B-Instruct-int4-ov}"
-MODEL_DIR="${HOME}/.local/share/smartcomplete/models/qwen2-0.5b-int4-ov"
+MODEL_REPO="${SMARTCOMPLETE_NPU_HF_REPO:-llmware/llama-3.2-1b-instruct-npu-ov}"
+MODEL_DIR="${HOME}/.local/share/smartcomplete/models/llama-3.2-1b-npu-ov"
 INSTALL_DIR="${HOME}/.local/share/smartcomplete"
 UNIT_DIR="${HOME}/.config/systemd/user"
 PORT="${SMARTCOMPLETE_NPU_PORT:-11439}"
 
-echo "[1/5] Installing OpenVINO GenAI + Intel NPU driver packages..."
-sudo pacman -S --needed openvino-genai openvino-intel-npu-plugin intel-npu-driver intel-npu-compiler
+echo "[1/6] Installing Intel NPU driver packages + uv..."
+# Note: Arch's extra/openvino-intel-npu-plugin is compiled without -mavx2 and fails during
+# inference (util_xarch.cpp:1538). We install Intel's official AVX2-enabled openvino-genai
+# wheel in an isolated Python 3.12 venv via uv instead.
+sudo pacman -S --needed intel-npu-driver intel-npu-compiler uv
 echo "  Granting ${USER} access to Intel NPU (/dev/accel/accel0 via render group)..."
 sudo usermod -aG render "${USER}"
 if [ -e /dev/accel/accel0 ]; then
     sudo setfacl -m "u:${USER}:rw" /dev/accel/accel0 || true
 fi
 
-echo "[2/5] Downloading ${MODEL_REPO} (~380 MB INT4) to ${MODEL_DIR}..."
+echo "[2/6] Provisioning isolated Python 3.12 venv with Intel's AVX2 openvino-genai wheel..."
 mkdir -p "${MODEL_DIR}" "${INSTALL_DIR}" "${UNIT_DIR}"
+if [ ! -x "${INSTALL_DIR}/venv/bin/python" ]; then
+    uv venv --python 3.12 "${INSTALL_DIR}/venv"
+fi
+uv pip install --python "${INSTALL_DIR}/venv/bin/python" openvino-genai
+
+echo "[3/6] Downloading ${MODEL_REPO} (~700 MB INT4 NPU-optimized) to ${MODEL_DIR}..."
 if [ -f "${MODEL_DIR}/openvino_model.xml" ]; then
     echo "  Model already present at ${MODEL_DIR}, skipping download."
 else
@@ -48,13 +57,13 @@ for fname in files:
 PY
 fi
 
-echo "[3/5] Installing server script and systemd user service..."
+echo "[4/6] Installing server script and systemd user service..."
 install -m 0755 "${SCRIPT_DIR}/npu_autocomplete_server.py" "${INSTALL_DIR}/npu_autocomplete_server.py"
 install -m 0644 "${SCRIPT_DIR}/smartcomplete-npu.service" "${UNIT_DIR}/smartcomplete-npu.service"
 systemctl --user daemon-reload
 systemctl --user enable --now smartcomplete-npu.service
 
-echo "[4/5] Waiting for http://127.0.0.1:${PORT}/health ..."
+echo "[5/6] Waiting for http://127.0.0.1:${PORT}/health ..."
 HEALTH_OK=0
 for i in $(seq 1 45); do
     if curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
@@ -70,7 +79,7 @@ if [ "${HEALTH_OK}" -ne 1 ]; then
 fi
 curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:${PORT}/health" && echo
 
-echo "[5/5] Measuring synthetic EN/ES completion latency (p50/p95)..."
+echo "[6/6] Measuring synthetic EN/ES completion latency (p50/p95)..."
 /usr/bin/python3 - "${PORT}" <<'PY'
 import json, statistics, sys, time, urllib.request
 
@@ -112,7 +121,7 @@ to ~/.config/linuxcomplete/linuxcomplete.conf and restart omarchy-fcitx5.service
   "ai_rerank_enabled": true,
   "ai_mode": "generate",
   "ai_max_words": 3,
-  "ai_model": "qwen2-0.5b-instruct-int4-ov",
+  "ai_model": "llama-3.2-1b-npu-ov",
   "ai_api_base": "http://127.0.0.1:${PORT}/v1",
   "ai_debounce_ms": 90,
   "ai_timeout_ms": 800
