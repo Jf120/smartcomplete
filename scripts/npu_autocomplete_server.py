@@ -14,6 +14,7 @@ Endpoints:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import signal
@@ -51,8 +52,139 @@ def _mock_complete(prompt: str) -> str:
     return " right now"
 
 
+class OpenVinoGenAiC:
+    """Thin ctypes wrapper around Omarchy's /usr/lib/libopenvino_genai_c.so C API."""
+
+    def __init__(self, lib_path: str = "/usr/lib/libopenvino_genai_c.so") -> None:
+        self.lib = ctypes.CDLL(lib_path)
+        self.lib.ov_genai_llm_pipeline_create.restype = ctypes.c_int
+        self.lib.ov_genai_llm_pipeline_free.argtypes = [ctypes.c_void_p]
+        self.lib.ov_genai_llm_pipeline_generate.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.lib.ov_genai_llm_pipeline_generate.restype = ctypes.c_int
+        self.lib.ov_genai_generation_config_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.ov_genai_generation_config_create.restype = ctypes.c_int
+        self.lib.ov_genai_generation_config_free.argtypes = [ctypes.c_void_p]
+        self.lib.ov_genai_generation_config_set_max_new_tokens.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        self.lib.ov_genai_generation_config_set_max_new_tokens.restype = ctypes.c_int
+        self.lib.ov_genai_generation_config_set_do_sample.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+        ]
+        self.lib.ov_genai_generation_config_set_do_sample.restype = ctypes.c_int
+        self.lib.ov_genai_generation_config_set_temperature.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+        ]
+        self.lib.ov_genai_generation_config_set_temperature.restype = ctypes.c_int
+        self.lib.ov_genai_decoded_results_get_string.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.lib.ov_genai_decoded_results_get_string.restype = ctypes.c_int
+        self.lib.ov_genai_decoded_results_free.argtypes = [ctypes.c_void_p]
+
+    def create_pipeline(self, model_dir: str, device: str, cache_dir: str) -> ctypes.c_void_p:
+        model_b = model_dir.encode("utf-8")
+        dev_b = device.encode("utf-8")
+        cache_b = cache_dir.encode("utf-8")
+        if device == "NPU":
+            attempts = [
+                (
+                    6,
+                    (
+                        ctypes.c_char_p(b"CACHE_DIR"),
+                        ctypes.c_char_p(cache_b),
+                        ctypes.c_char_p(b"MAX_PROMPT_LEN"),
+                        ctypes.c_char_p(b"128"),
+                        ctypes.c_char_p(b"MIN_RESPONSE_LEN"),
+                        ctypes.c_char_p(b"16"),
+                    ),
+                ),
+                (2, (ctypes.c_char_p(b"CACHE_DIR"), ctypes.c_char_p(cache_b))),
+            ]
+        else:
+            attempts = [(0, ())]
+
+        last_rc = -1
+        for nargs, extra in attempts:
+            pipe = ctypes.c_void_p()
+            rc = self.lib.ov_genai_llm_pipeline_create(
+                ctypes.c_char_p(model_b),
+                ctypes.c_char_p(dev_b),
+                ctypes.c_size_t(nargs),
+                ctypes.byref(pipe),
+                *extra,
+            )
+            if rc == 0 and pipe.value:
+                return pipe
+            last_rc = rc
+        raise RuntimeError(f"ov_genai_llm_pipeline_create({device}) failed with status {last_rc}")
+
+    def free_pipeline(self, pipe: ctypes.c_void_p | None) -> None:
+        if pipe and pipe.value:
+            self.lib.ov_genai_llm_pipeline_free(pipe)
+
+    def generate(
+        self,
+        pipe: ctypes.c_void_p,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> str:
+        cfg = ctypes.c_void_p()
+        res = ctypes.c_void_p()
+        try:
+            rc = self.lib.ov_genai_generation_config_create(ctypes.byref(cfg))
+            if rc != 0 or not cfg.value:
+                raise RuntimeError(f"ov_genai_generation_config_create failed with status {rc}")
+            self.lib.ov_genai_generation_config_set_max_new_tokens(
+                cfg, ctypes.c_size_t(max_tokens)
+            )
+            do_sample = temperature > 0.0
+            self.lib.ov_genai_generation_config_set_do_sample(cfg, ctypes.c_bool(do_sample))
+            if do_sample:
+                self.lib.ov_genai_generation_config_set_temperature(
+                    cfg, ctypes.c_float(temperature)
+                )
+
+            rc = self.lib.ov_genai_llm_pipeline_generate(
+                pipe,
+                ctypes.c_char_p(prompt.encode("utf-8")),
+                cfg,
+                None,
+                ctypes.byref(res),
+            )
+            if rc != 0 or not res.value:
+                raise RuntimeError(f"ov_genai_llm_pipeline_generate failed with status {rc}")
+
+            size = ctypes.c_size_t(0)
+            rc = self.lib.ov_genai_decoded_results_get_string(res, None, ctypes.byref(size))
+            if rc != 0:
+                raise RuntimeError(f"ov_genai_decoded_results_get_string(size) failed: {rc}")
+            buf = ctypes.create_string_buffer(size.value + 1)
+            rc = self.lib.ov_genai_decoded_results_get_string(res, buf, ctypes.byref(size))
+            if rc != 0:
+                raise RuntimeError(f"ov_genai_decoded_results_get_string(copy) failed: {rc}")
+            return buf.value.decode("utf-8", errors="replace")
+        finally:
+            if res.value:
+                self.lib.ov_genai_decoded_results_free(res)
+            if cfg.value:
+                self.lib.ov_genai_generation_config_free(cfg)
+
+
 class InferenceBackend:
-    """Thread-safe wrapper around OpenVINO GenAI LLMPipeline with NPU-first selection."""
+    """Thread-safe wrapper around OpenVINO GenAI C API with NPU-first selection."""
 
     def __init__(
         self,
@@ -72,7 +204,8 @@ class InferenceBackend:
         self.mock = mock
 
         self._lock = threading.Lock()
-        self._pipe: Any = None
+        self._ov: OpenVinoGenAiC | None = None
+        self._pipe: ctypes.c_void_p | None = None
         self._last_used = time.monotonic()
         self._stop_event = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -86,6 +219,8 @@ class InferenceBackend:
     def stop(self) -> None:
         self._stop_event.set()
         with self._lock:
+            if self._ov is not None and self._pipe is not None:
+                self._ov.free_pipeline(self._pipe)
             self._pipe = None
 
     def is_loaded(self) -> bool:
@@ -103,13 +238,16 @@ class InferenceBackend:
                     self._pipe is not None
                     and time.monotonic() - self._last_used >= self.idle_unload_seconds
                 ):
+                    if self._ov is not None:
+                        self._ov.free_pipeline(self._pipe)
                     self._pipe = None
                     print("[smartcomplete-npu] Unloaded idle model to save RAM/power", flush=True)
 
     def _ensure_loaded_locked(self) -> None:
         if self.mock or self._pipe is not None:
             return
-        import openvino_genai as ov_genai  # type: ignore[import-not-found]
+        if self._ov is None:
+            self._ov = OpenVinoGenAiC()
 
         Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
         candidates = (
@@ -118,14 +256,9 @@ class InferenceBackend:
         last_err: Exception | None = None
         for dev in candidates:
             try:
-                kwargs: dict[str, Any] = {"CACHE_DIR": self.cache_dir}
-                if dev == "NPU":
-                    # Fixed small bounds enable static NPU graph compilation & fast low-power runs.
-                    kwargs["MAX_PROMPT_LEN"] = 128
-                    kwargs["MIN_RESPONSE_LEN"] = 16
                 print(f"[smartcomplete-npu] Loading {self.model_dir} on {dev}...", flush=True)
                 t0 = time.monotonic()
-                self._pipe = ov_genai.LLMPipeline(self.model_dir, dev, **kwargs)
+                self._pipe = self._ov.create_pipeline(self.model_dir, dev, self.cache_dir)
                 self.active_device = dev
                 self._last_used = time.monotonic()
                 print(
@@ -135,7 +268,14 @@ class InferenceBackend:
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-                print(f"[smartcomplete-npu] Failed to init on {dev}: {exc}", file=sys.stderr, flush=True)
+                hint = ""
+                if dev == "NPU" and not os.access("/dev/accel/accel0", os.R_OK | os.W_OK):
+                    hint = " (hint: /dev/accel/accel0 not rw; add user to 'render' group or run setfacl)"
+                print(
+                    f"[smartcomplete-npu] Failed to init on {dev}: {exc}{hint}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         raise RuntimeError(f"Could not load model on {candidates}: {last_err}")
 
     def _apply_stops(self, text: str, stops: list[str] | None) -> str:
@@ -158,20 +298,14 @@ class InferenceBackend:
         with self._lock:
             self._ensure_loaded_locked()
             self._last_used = time.monotonic()
-            import openvino_genai as ov_genai  # type: ignore[import-not-found]
-
-            cfg = ov_genai.GenerationConfig()
-            cfg.max_new_tokens = max_tokens
-            if temperature <= 0.0:
-                cfg.do_sample = False
-            else:
-                cfg.do_sample = True
-                cfg.temperature = float(temperature)
-            if stops:
-                cfg.stop_strings = set(stops)
-
-            result = self._pipe.generate(prompt, cfg)
-            return self._apply_stops(str(result), stops)
+            assert self._ov is not None and self._pipe is not None
+            result = self._ov.generate(
+                self._pipe,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            return self._apply_stops(result, stops)
 
     def chat(self, messages: list[dict[str, Any]], max_tokens: int, temperature: float) -> str:
         max_tokens = max(1, min(int(max_tokens), 512))

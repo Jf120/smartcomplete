@@ -13,6 +13,11 @@ PORT="${SMARTCOMPLETE_NPU_PORT:-11439}"
 
 echo "[1/5] Installing OpenVINO GenAI + Intel NPU driver packages..."
 sudo pacman -S --needed openvino-genai openvino-intel-npu-plugin intel-npu-driver intel-npu-compiler
+echo "  Granting ${USER} access to Intel NPU (/dev/accel/accel0 via render group)..."
+sudo usermod -aG render "${USER}"
+if [ -e /dev/accel/accel0 ]; then
+    sudo setfacl -m "u:${USER}:rw" /dev/accel/accel0 || true
+fi
 
 echo "[2/5] Downloading ${MODEL_REPO} (~380 MB INT4) to ${MODEL_DIR}..."
 mkdir -p "${MODEL_DIR}" "${INSTALL_DIR}" "${UNIT_DIR}"
@@ -50,13 +55,20 @@ systemctl --user daemon-reload
 systemctl --user enable --now smartcomplete-npu.service
 
 echo "[4/5] Waiting for http://127.0.0.1:${PORT}/health ..."
-for i in $(seq 1 30); do
-    if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+HEALTH_OK=0
+for i in $(seq 1 45); do
+    if curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+        HEALTH_OK=1
         break
     fi
     sleep 1
 done
-curl -sf "http://127.0.0.1:${PORT}/health" && echo
+if [ "${HEALTH_OK}" -ne 1 ]; then
+    echo "ERROR: smartcomplete-npu.service did not become healthy within 45s." >&2
+    journalctl --user -u smartcomplete-npu.service -n 20 --no-pager >&2 || true
+    exit 1
+fi
+curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:${PORT}/health" && echo
 
 echo "[5/5] Measuring synthetic EN/ES completion latency (p50/p95)..."
 /usr/bin/python3 - "${PORT}" <<'PY'
@@ -64,6 +76,7 @@ import json, statistics, sys, time, urllib.request
 
 port = sys.argv[1]
 url = f"http://127.0.0.1:{port}/v1/completions"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 prompts = [
     "I will see you ",
     "Thank you so much for ",
@@ -78,7 +91,7 @@ for p in prompts:
     body = json.dumps({"prompt": p, "max_tokens": 8, "temperature": 0.0, "stop": ["\n", "."]}).encode()
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with opener.open(req, timeout=15) as resp:
         data = json.loads(resp.read().decode())
     dt = (time.perf_counter() - t0) * 1000.0
     latencies_ms.append(dt)
