@@ -18,6 +18,7 @@ struct TrieNode {
 struct Candidate {
     std::string word;
     int score;  // Combined frequency score
+    bool is_correction = false;
 
     bool operator<(const Candidate& other) const {
         return score > other.score;  // Higher score first

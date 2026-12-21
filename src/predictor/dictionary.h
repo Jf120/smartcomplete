@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -18,11 +19,14 @@ public:
     Dictionary();
     ~Dictionary();
 
+    using WordCallback = std::function<void(const std::string& word, int freq)>;
+
     // Load a dictionary file into the trie
-    bool load(const std::string& dict_path, const std::string& freq_path, Language lang);
+    bool load(const std::string& dict_path, const std::string& freq_path, Language lang,
+              const WordCallback& on_word = nullptr);
 
     // Load user dictionary
-    bool load_user_dict(const std::string& path);
+    bool load_user_dict(const std::string& path, const WordCallback& on_word = nullptr);
 
     // Save user dictionary
     bool save_user_dict(const std::string& path) const;

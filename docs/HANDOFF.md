@@ -16,6 +16,7 @@ Engineering diary:
 - [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md)
 - [`docs/diary/2026-12-21-phase2-rolling-context-and-async-client.md`](diary/2026-12-21-phase2-rolling-context-and-async-client.md)
 - [`docs/diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md`](diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md)
+- [`docs/diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md`](diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md)
 
 ## Repo State
 
@@ -25,8 +26,8 @@ Engineering diary:
   - `upstream` → `https://github.com/ekremx25/smartcomplete.git`
 - **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
 - **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
-- **Current branch:** `feat/phase3-4-npu-bilingual` (bug fixes + Phase 3 generative Tier 2 + Intel NPU server scripts + Phase 4 bilingual EN/ES Tier 1; not pushed yet).
-- **Verified status:** `ctest --test-dir build --output-on-failure` → **18/18 passed (100%) in 8.00 sec**.
+- **Current branch:** `feat/phase5a-autocorrect-and-learning` (built on `feat/phase3-4-npu-bilingual` @ `34f3e06`; not pushed yet).
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **19/19 passed (100%) in 22.51 sec**, zero compiler warnings.
 - **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-npu-ov"`, `p50=161.7 ms`, `p95=297.4 ms`, `MemoryCurrent=953 MiB`).
 
 ## What Is Done
@@ -80,8 +81,24 @@ To enable/reinstall the battery-friendly Intel NPU local model (`llmware/llama-3
 - **Stop `omarchy-fcitx5.service` before editing `~/.config/fcitx5/profile` or `~/.config/fcitx5/config`**, or use `/usr/share/omarchy/bin/omarchy-restart-xcompose`.
 - **Debug bypasses live:** launch Fcitx5 with `LINUXCOMPLETE_DEBUG=1` to see which `ic->program()` or capability flag triggered bypass.
 
+### Phase 5A (`feat/phase5a-autocorrect-and-learning`)
+1. **Corpus-calibrated bilingual data (`scripts/build_bilingual_data.py`):**
+   - `data/frequency/en_freq.txt`: 25,328 calibrated entries (upgraded 218 artificially low legacy scores like `hello 250→2932`, `tomorrow 160→2752`, `open 24→2723`, `always 42→3011`).
+   - `data/dict/es_ES.txt`: 25,001 Spanish words (up from 576; blocked 2,670 unaccented typo folds + stray `manana`).
+   - `data/frequency/es_freq.txt`: 25,002 calibrated entries; `data/ngram/es_bigrams.txt`: 501 conversational bigrams.
+2. **QWERTY-aware `AutoCorrector` (`src/predictor/autocorrect.{h,cpp}`):**
+   - Unambiguous Spanish accent restoration (3,928 entries) + QWERTY-weighted Damerau-Levenshtein across top 45,000 indexed words (`freq >= 60`).
+   - Strict safety gate (skips acronyms, `camelCase`, digits/symbols, valid words, ambiguous ES words, and `never_autocorrect.txt`).
+   - Immediate `Backspace` undo via `SurroundingText` reverting the correction and persisting `never_autocorrect.txt`.
+3. **Personal learning & bug fixes:**
+   - Fixed upstream `filter_candidates()` prefix-drop bug and `update_candidates()` same-length filter using `Candidate::is_correction`.
+   - Fixed `text_utils::match_case_to_buffer()` leading uppercase preservation (`Teh`→`The`, `Manana`→`Mañana`).
+   - Raised `user_ngram_` weight (`6→500`, `previous_word_` `4→120`), added autosave every 25 words, and added Spanish sentence starters.
+   - Added `tests/autocorrect_test.cpp` (`19/19` CTest passing).
+
 ## Next Steps (Continue Here)
 
-1. Run `sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service` and test live in Firefox/Omamail (EN + ES accent-insensitive completion + `Shift+CapsLock` accents + `<Multi_key> <space> <n>`).
-2. Enable generative mode in `~/.config/linuxcomplete/linuxcomplete.conf` (`languages: ["en", "es"]`, `ai_rerank_enabled: true`, `ai_mode: "generate"`, `ai_max_words: 3`, `ai_model: "llama-3.2-1b-npu-ov"`, `ai_api_base: "http://127.0.0.1:11439/v1"`), restart `omarchy-fcitx5.service`, and test live against the running `smartcomplete-npu.service`.
-3. Merge branches to `main` and push when approved.
+1. Install Phase 5A and restart Fcitx5:
+   `cd ~/Documents/projects/smartcomplete && sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`
+2. Test live in Firefox/Omamail (`teh `, `mispelling `, `tambien `, `manana `, `porqeu `, plus immediate `Backspace` to undo).
+3. Phase 5B (optional next): swap NPU to a **base** causal model + token-probability confidence gating + language filter to eliminate instruct-model hallucinations.

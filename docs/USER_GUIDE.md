@@ -1,7 +1,8 @@
 # SmartComplete User Guide
 
 SmartComplete is a fast, private, system-wide predictive autocomplete engine for Linux (Wayland / X11 via Fcitx5). It combines:
-- **Instant offline bilingual predictions** (English & Spanish on a single US keyboard — type `manana` and get `mañana`).
+- **Instant offline bilingual predictions** (English & Spanish on a single US keyboard — type `manana` and get `mañana`, across ~94.6K combined words).
+- **Automatic `Space` autocorrect with instant `Backspace` undo** (fixes typos like `teh `→`the `, `mispelling `→`misspelling `, `porqeu `→`porque `, and unambiguous missing accents like `tambien `→`también `).
 - **Optional local AI continuations** (1–3 word Hex-style suggestions powered by an **Intel NPU**, or any OpenAI-compatible endpoint).
 - **Native accent & macro support** via `Shift+CapsLock` (`XCompose`).
 - **Strong privacy defaults** — passwords, URLs, and sensitive fields never hit any AI backend, and the local NPU server stays strictly on `127.0.0.1`.
@@ -56,11 +57,20 @@ This script:
 |---|---|
 | `Tab` | Accept the highlighted (or first) suggestion |
 | `↑` / `↓` | Move between suggestions |
-| `Space` | Commit the current word and trigger next-word predictions |
+| `Space` | Commit the current word, apply safe autocorrect/auto-accent, and trigger next-word predictions |
+| `Backspace` *(immediately after autocorrect)* | Undo the autocorrection and permanently add that word to your `never_autocorrect.txt` list |
 | `Enter` | Insert a newline / submit (never accidentally accepts a suggestion) |
 | `Esc` | Dismiss the suggestion bar |
 | `Ctrl+Space` | Toggle SmartComplete on/off |
 | `Shift+CapsLock` | Compose key (`Multi_key`) for accents and `~/.XCompose` macros |
+
+### Automatic Autocorrect & Undo
+
+When `"auto_correct_enabled": true` (default), pressing `Space` automatically fixes clear typos and unambiguous missing Spanish accents in `< 2 ms`:
+- **English:** `teh ` → `the `, `recieve ` → `receive `, `tomorow ` → `tomorrow `, `helo ` → `hello `, `mispelling ` → `misspelling `
+- **Spanish:** `tambien ` → `también `, `manana ` → `mañana `, `informacion ` → `información `, `espanol ` → `español `, `porqeu ` → `porque `, `gracais ` → `gracias `
+- **What it never touches:** ALL-CAPS acronyms (`API`, `NPU`), `camelCase`, words with digits/symbols, valid EN/ES/learned words, and ambiguous Spanish words (`esta`, `si`, `mas`, `como`, `que`, `solo`, `tu`, `el`, `mi`, `se`, `de`, `te`).
+- **Undo in one keystroke:** If an autocorrection ever guesses wrong, press `Backspace` immediately after `Space`. SmartComplete restores what you literally typed, learns it, and saves it to `~/.local/share/linuxcomplete/user/never_autocorrect.txt` so it won't rewrite that word again.
 
 ### Bilingual Typing (No Layout Switching Needed)
 
@@ -105,6 +115,7 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
     "max_candidates": 5,
     "min_prefix_length": 2,
     "learn_new_words": true,
+    "auto_correct_enabled": true,
 
     "languages": ["en", "es"],
 
@@ -129,7 +140,8 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
 |---|---|---|
 | `max_candidates` | `5` | Maximum suggestions shown in the popup. |
 | `min_prefix_length` | `2` | Minimum characters before prefix completions appear. |
-| `learn_new_words` | `true` | Learn and boost words you accept with `Tab`. |
+| `learn_new_words` | `true` | Learn and boost words/bigrams you accept or type (autosaves every 25 words). |
+| `auto_correct_enabled` | `true` | Enables automatic `Space` typo & unambiguous accent correction (override with `LINUXCOMPLETE_AUTO_CORRECT=0/1`). |
 | `languages` | `["en", "es"]` | Active Tier 1 dictionaries loaded together. |
 | `disabled_programs` | *(27 terminals/shells)* | **Replaces** the default blocklist if specified. |
 | `disabled_programs_extend` | `[]` | **Appends** app names to the default blocklist (recommended). Prefix matching only applies to names `>= 4` chars so `"st"` won't block `"steam"` or `"studio"`. |

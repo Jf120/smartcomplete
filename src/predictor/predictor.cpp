@@ -82,26 +82,37 @@ Language Predictor::preferred_language(const std::string& /*prefix*/) const {
 
 std::vector<Candidate> Predictor::sentence_starter_predictions(const std::string& prefix,
                                                                int max_results) const {
-    static const std::vector<std::string> starters = {
+    static const std::vector<std::string> en_starters = {
         "i", "the", "this", "we", "you", "it", "they", "today", "hello", "thanks",
         "actually", "honestly", "maybe", "well", "so", "because", "if", "when",
         "sorry", "please", "good", "love"
     };
+    static const std::vector<std::string> es_starters = {
+        "hola", "buenos", "buenas", "gracias", "muchas", "estoy", "vamos",
+        "quiero", "necesito", "creo", "mañana", "hoy", "claro", "perfecto"
+    };
+    const bool has_spanish =
+        std::find(config_.languages.begin(), config_.languages.end(), "es") != config_.languages.end();
 
     std::vector<Candidate> results;
-    results.reserve(starters.size());
-    for (size_t i = 0; i < starters.size(); ++i) {
-        const auto& word = starters[i];
-        if (!starts_with_folded(word, prefix)) {
-            continue;
+    results.reserve(en_starters.size() + (has_spanish ? es_starters.size() : 0));
+    auto add_starters = [&](const std::vector<std::string>& list, int base_mult) {
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& word = list[i];
+            if (!starts_with_folded(word, prefix)) {
+                continue;
+            }
+            int score = static_cast<int>((list.size() - i) * base_mult);
+            auto it = user_freq_.find(to_lower_ascii(word));
+            if (it != user_freq_.end()) {
+                score += it->second * 40;
+            }
+            results.push_back({word, score});
         }
-
-        int score = static_cast<int>((starters.size() - i) * 120);
-        auto it = user_freq_.find(to_lower_ascii(word));
-        if (it != user_freq_.end()) {
-            score += it->second * 40;
-        }
-        results.push_back({word, score});
+    };
+    add_starters(en_starters, 120);
+    if (has_spanish) {
+        add_starters(es_starters, 90);
     }
 
     std::sort(results.begin(), results.end());
@@ -151,11 +162,16 @@ std::vector<Candidate> Predictor::contraction_predictions(const std::string& pre
 bool Predictor::init() {
     bool success = false;
 
+    autocorrect_.clear_words();
+    auto index_word = [this](const std::string& w, int freq) {
+        autocorrect_.add_word(w, freq);
+    };
+
     // Load English dictionary
     std::string en_dict = config_.dict_dir + "/en_US.txt";
     std::string en_freq = config_.dict_dir + "/../frequency/en_freq.txt";
     if (std::filesystem::exists(en_dict)) {
-        success |= dictionary_.load(en_dict, en_freq, Language::English);
+        success |= dictionary_.load(en_dict, en_freq, Language::English, index_word);
     }
 
     const bool load_spanish =
@@ -164,14 +180,16 @@ bool Predictor::init() {
         const std::string es_dict = config_.dict_dir + "/es_ES.txt";
         const std::string es_freq = config_.dict_dir + "/../frequency/es_freq.txt";
         if (std::filesystem::exists(es_dict)) {
-            success |= dictionary_.load(es_dict, es_freq, Language::Spanish);
+            success |= dictionary_.load(es_dict, es_freq, Language::Spanish, index_word);
         }
     }
 
     // Load user dictionary
     if (!config_.user_dict_path.empty()) {
-        dictionary_.load_user_dict(config_.user_dict_path);
+        dictionary_.load_user_dict(config_.user_dict_path, index_word);
     }
+
+    autocorrect_.finalize();
 
     // Load ngram data
     std::string ngram_dir = config_.dict_dir + "/../ngram";
@@ -192,13 +210,24 @@ bool Predictor::init() {
         }
     }
 
-    // Load user learned bigrams
+    // Load user learned bigrams and never-autocorrect list
     std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
-    user_ngram_path_ = home + "/.local/share/linuxcomplete/user/learned_bigrams.txt";
-    user_freq_path_ = home + "/.local/share/linuxcomplete/user/user_freq.txt";
+    std::filesystem::path user_dir =
+        !config_.user_dict_path.empty()
+            ? std::filesystem::path(config_.user_dict_path).parent_path()
+            : std::filesystem::path(home) / ".local" / "share" / "linuxcomplete" / "user";
+    if (user_dir.empty()) {
+        user_dir = std::filesystem::path(home) / ".local" / "share" / "linuxcomplete" / "user";
+    }
+    user_ngram_path_ = (user_dir / "learned_bigrams.txt").string();
+    user_freq_path_ = (user_dir / "user_freq.txt").string();
+    never_autocorrect_path_ = (user_dir / "never_autocorrect.txt").string();
 
     if (std::filesystem::exists(user_ngram_path_)) {
         user_ngram_.load(user_ngram_path_);
+    }
+    if (std::filesystem::exists(never_autocorrect_path_)) {
+        autocorrect_.load_never_autocorrect(never_autocorrect_path_);
     }
 
     // Load phrase completions
@@ -225,6 +254,8 @@ bool Predictor::init() {
 
     std::cout << "[SmartComplete] Predictor initialized with "
               << dictionary_.trie().size() << " words, "
+              << autocorrect_.indexed_candidate_count() << " autocorrect words ("
+              << autocorrect_.accent_map_size() << " unambiguous accents), "
               << (system_ngram_.size() + user_ngram_.size()) << " bigrams, "
               << phrase_model_.size() << " phrases, "
               << emoji_model_.size() << " emojis, "
@@ -316,18 +347,19 @@ std::vector<Candidate> Predictor::filter_candidates(const std::string& prefix,
 
     for (auto& candidate : candidates) {
         const std::string folded_word = fold_for_matching(candidate.word);
-        if (!folded_prefix.empty() && folded_word.rfind(folded_prefix, 0) != 0) {
+        if (!candidate.is_correction && !folded_prefix.empty() &&
+            folded_word.rfind(folded_prefix, 0) != 0) {
             continue;
         }
 
         const bool is_contraction = candidate.word.find('\'') != std::string::npos;
 
-        if (candidate.score < min_score && !is_contraction) {
+        if (candidate.score < min_score && !is_contraction && !candidate.is_correction) {
             continue;
         }
 
         // Absolute floor — no rare/noise words with trivial scores.
-        if (candidate.score < extension_floor && !is_contraction) {
+        if (candidate.score < extension_floor && !is_contraction && !candidate.is_correction) {
             continue;
         }
 
@@ -415,7 +447,23 @@ std::vector<Candidate> Predictor::typo_correction_predictions(const std::string&
             score += 20;
         }
 
-        results.push_back({correction, score});
+        results.push_back({correction, score, true});
+    }
+
+    if (config_.auto_correct_enabled && !dictionary_.trie().contains(prefix)) {
+        if (auto corrected = auto_correct(prefix)) {
+            const std::string corr_lower = to_lower_ascii(*corrected);
+            bool exists = false;
+            for (const auto& r : results) {
+                if (to_lower_ascii(r.word) == corr_lower) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                results.push_back({*corrected, 750, true});
+            }
+        }
     }
 
     std::sort(results.begin(), results.end());
@@ -441,12 +489,12 @@ std::vector<Candidate> Predictor::merge_context_predictions(int max_results) con
 
     if (!last_word_.empty()) {
         absorb(system_ngram_.predict_next(last_word_, max_results * 2), 12);
-        absorb(user_ngram_.predict_next(last_word_, max_results * 2), 6);
+        absorb(user_ngram_.predict_next(last_word_, max_results * 2), 500);
     }
 
     if (!previous_word_.empty()) {
         absorb(system_ngram_.predict_next(previous_word_, max_results), 2);
-        absorb(user_ngram_.predict_next(previous_word_, max_results), 4);
+        absorb(user_ngram_.predict_next(previous_word_, max_results), 120);
     }
 
     std::vector<Candidate> results;
@@ -535,7 +583,46 @@ void Predictor::learn_word(const std::string& word) {
     if (word.length() >= 2 && !dictionary_.trie().contains(word)) {
         dictionary_.trie().insert(word, 25);
         dictionary_.record_user_word(word, 5);
+        autocorrect_.add_word(word, 100);
     }
+}
+
+std::optional<std::string> Predictor::auto_correct(const std::string& word) const {
+    if (!config_.auto_correct_enabled) return std::nullopt;
+    if (last_word_.empty()) {
+        return autocorrect_.suggest(word);
+    }
+    const auto sys_next = system_ngram_.predict_next(last_word_, 20);
+    const auto usr_next = user_ngram_.predict_next(last_word_, 20);
+    auto bonus = [&](const std::string& cand) -> double {
+        const std::string cl = to_lower_ascii(cand);
+        double b = 0.0;
+        for (const auto& ng : usr_next) {
+            if (to_lower_ascii(ng.word) == cl) {
+                b += 1.5;
+                break;
+            }
+        }
+        for (const auto& ng : sys_next) {
+            if (to_lower_ascii(ng.word) == cl) {
+                b += 1.0;
+                break;
+            }
+        }
+        return b;
+    };
+    return autocorrect_.suggest(word, bonus);
+}
+
+void Predictor::reject_autocorrect(const std::string& original_word) {
+    if (original_word.empty()) return;
+    autocorrect_.add_never_autocorrect(original_word);
+    learn_word(original_word);
+    save();
+}
+
+bool Predictor::is_never_autocorrect(const std::string& word) const {
+    return autocorrect_.is_never_autocorrect(word);
 }
 
 void Predictor::replace_current_word(const std::string& word) {
@@ -565,7 +652,11 @@ void Predictor::save() {
     if (!user_ngram_path_.empty()) {
         user_ngram_.save(user_ngram_path_);
     }
+    if (!never_autocorrect_path_.empty()) {
+        autocorrect_.save_never_autocorrect(never_autocorrect_path_);
+    }
     save_user_freq();
+    completed_since_save_ = 0;
 }
 
 void Predictor::load_user_freq() {
@@ -667,6 +758,9 @@ void Predictor::register_completed_word(const std::string& word, bool boost_trie
     last_word_ = word;
     buffer_.clear();
     sentence_start_ = false;
+    if (++completed_since_save_ >= 25) {
+        save();
+    }
 }
 
 } // namespace linuxcomplete

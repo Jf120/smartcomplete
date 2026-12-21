@@ -63,6 +63,8 @@ std::string match_case_to_buffer(const std::string& buffer, std::string word) {
     const auto first = static_cast<unsigned char>(buffer[0]);
     if (first >= 'a' && first <= 'z' && word[0] >= 'A' && word[0] <= 'Z') {
         word[0] = static_cast<char>(word[0] + 32);
+    } else if (first >= 'A' && first <= 'Z' && word[0] >= 'a' && word[0] <= 'z') {
+        word[0] = static_cast<char>(word[0] - 32);
     }
     return word;
 }

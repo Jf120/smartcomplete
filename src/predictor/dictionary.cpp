@@ -10,7 +10,7 @@ Dictionary::Dictionary() = default;
 Dictionary::~Dictionary() = default;
 
 bool Dictionary::load(const std::string& dict_path, const std::string& freq_path,
-                      Language /*lang*/) {
+                      Language /*lang*/, const WordCallback& on_word) {
     // Load frequency data first
     std::unordered_map<std::string, int> frequencies;
     if (!freq_path.empty()) {
@@ -56,6 +56,7 @@ bool Dictionary::load(const std::string& dict_path, const std::string& freq_path
         }
 
         trie_.insert(word, freq);
+        if (on_word) on_word(word, freq);
         loaded++;
     }
 
@@ -63,7 +64,7 @@ bool Dictionary::load(const std::string& dict_path, const std::string& freq_path
     return true;
 }
 
-bool Dictionary::load_user_dict(const std::string& path) {
+bool Dictionary::load_user_dict(const std::string& path, const WordCallback& on_word) {
     std::ifstream file(path);
     if (!file.is_open()) return false;
 
@@ -76,6 +77,7 @@ bool Dictionary::load_user_dict(const std::string& path) {
             trie_.insert(word, 1);
             trie_.boost(word, freq);
             user_words_[word] = freq;
+            if (on_word) on_word(word, std::max(1, freq));
         }
     }
 

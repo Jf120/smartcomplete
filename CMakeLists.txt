@@ -43,6 +43,7 @@ add_library(linuxcomplete_predictor STATIC
     src/predictor/trie.cpp
     src/predictor/predictor.cpp
     src/predictor/ai_reranker.cpp
+    src/predictor/autocorrect.cpp
     src/predictor/context_buffer.cpp
     src/predictor/dictionary.cpp
     src/predictor/ngram.cpp
@@ -246,3 +247,15 @@ set_tests_properties(linuxcomplete_phase3_phase4_regression PROPERTIES TIMEOUT 6
 add_test(NAME linuxcomplete_npu_server_mock
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_server_mock_test.py
 )
+
+add_executable(linuxcomplete_autocorrect_test
+    tests/autocorrect_test.cpp
+    src/engine/engine.cpp
+    src/engine/engine_config.cpp
+)
+target_link_libraries(linuxcomplete_autocorrect_test PRIVATE Fcitx5::Core linuxcomplete_predictor)
+target_compile_definitions(linuxcomplete_autocorrect_test PRIVATE
+    PHASE5A_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+add_test(NAME linuxcomplete_autocorrect_regression COMMAND linuxcomplete_autocorrect_test)
+set_tests_properties(linuxcomplete_autocorrect_regression PROPERTIES TIMEOUT 60)

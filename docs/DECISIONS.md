@@ -21,6 +21,7 @@ This document records every major technical and product decision made in this fo
 | [ADR-009](#adr-009-model-selection-llama-32-1b-npu-ov-over-qwen2-05b-int4-ov) | Model Selection: `llama-3.2-1b-npu-ov` vs `qwen2-0.5b` | Accepted | Local AI |
 | [ADR-010](#adr-010-isolated-uv-python-312-venv-with-intels-avx2-openvino-genai-wheel) | Isolated `uv` Venv + Intel AVX2 `openvino-genai` Wheel | Accepted | Packaging |
 | [ADR-011](#adr-011-continuation-prompt-wrapper--chat-template-eos-stopping) | Continuation Prompt Wrapper & Chat-Template EOS | Accepted | Prompting |
+| [ADR-012](#adr-012-corpus-calibrated-bilingual-data-qwerty-autocorrect-backspace-undo--personal-bigram-weighting) | Corpus Bilingual Data, QWERTY Autocorrect & Undo | Accepted | NLP / UX |
 
 ---
 
@@ -195,3 +196,30 @@ This document records every major technical and product decision made in this fo
   - `'Buenos días, ¿cómo '` → `'estás?'` (`138.7 ms` warm)
   - `'Nos vemos '` → `'todos los días'` (`210.5 ms` warm)
   - `/v1/chat/completions`: `"Reply with one word: pong"` → `"Pong"`
+
+---
+
+## ADR-012: Corpus-Calibrated Bilingual Data, QWERTY Autocorrect, `Backspace` Undo & Personal Bigram Weighting
+
+- **Context:** Live bilingual typing exposed three concrete quality gaps:
+  1. Spanish Tier 1 only had 576 words and 200 bigrams, leaving almost all Spanish work to the 1B LLM.
+  2. English frequency data had 73,792 words stuck at `freq=1` (filtered out by `min_candidate_score=50`) **and** 218 legacy entries stuck at artificially low scores (`hello 250`, `tomorrow 160`, `open 24`, `always 42`) while newly imported corpus words scaled up to `4500`.
+  3. Automatic `Space` autocorrect only handled 6 hardcoded English contraction rules (`dont`, `i am`, etc.), and upstream `filter_candidates()` dropped non-prefix typo corrections (`teh`→`the`, `recieve`→`receive`).
+- **Decision:**
+  1. **Corpus-calibrated EN/ES data (`scripts/build_bilingual_data.py`):**
+     - Added top ~25,000 log-scaled words from FrequencyWords 2018 (`en_50k.txt`, `es_50k.txt`) to `data/frequency/en_freq.txt` (25,328 entries; upgrading 218 legacy low scores via `max(existing, corpus_score)`), `data/dict/es_ES.txt` (25,001 entries), and `data/frequency/es_freq.txt` (25,002 entries).
+     - Expanded `data/ngram/es_bigrams.txt` from 201 to 501 everyday conversational Spanish bigrams.
+     - Blocked 2,670 dominant unaccented Spanish misspellings (e.g., `tambien`, `informacion`, `espanol`) from entering `es_ES.txt` so they remain eligible for unambiguous auto-accenting, while keeping all ambiguous pairs (`esta`, `si`, `mas`, `como`, `que`, `solo`, `tu`, `el`, `mi`, `se`, `de`, `te`) untouched.
+  2. **QWERTY-weighted `AutoCorrector` (`src/predictor/autocorrect.{h,cpp}`):**
+     - Indexed top 45,000 high-frequency words (`freq >= 60`) into length buckets plus 3,928 unambiguous accent restorations.
+     - Weighted costs: diacritic base match `0.15`, doubled-letter insert/delete `0.55`, adjacent QWERTY substitution `0.65`, adjacent transposition `0.75`, general edit `1.0`. Setting doubled-letter cost (`0.55`) below QWERTY adjacency (`0.65`) fixed real collisions like `helo` → `hello` (instead of `hell`, where `o`/`l` sit vertically adjacent).
+     - Strict safety gate skips `< 3` codepoints, ALL-CAPS acronyms (`API`, `NPU`), `mixedCase`, digits/symbols, valid words, and `never_autocorrect_` entries.
+     - Fixed `text_utils::match_case_to_buffer()` to preserve leading uppercase (`Teh` → `The`, `Manana` → `Mañana`).
+  3. **Popup visibility & immediate `Backspace` undo (`src/engine/engine.{h,cpp}`):**
+     - Added `Candidate::is_correction` so `filter_candidates()` and `update_candidates()` show same-length/non-prefix corrections (`teh` → `the`, `recieve` → `receive`).
+     - Added `PendingAutocorrectUndo` so pressing `Backspace` immediately after an autocorrected `Space` reverts to the exact original text (via `SurroundingText`), adds the word to `~/.local/share/linuxcomplete/user/never_autocorrect.txt`, learns it as a valid user word, and saves immediately.
+  4. **Personal learning weight calibration (`src/predictor/predictor.cpp`):**
+     - Raised `user_ngram_` weight from `6` → `500` (and `previous_word_` from `4` → `120`). Because `system_ngram_` uses `score * 12` (`~940 * 12 = 11,280`) while `user_ngram_.learn()` adds `+10` per use, weight `500` means 1–2 uses boost strongly without hijacking and **3 uses (`15,000`) cleanly outrank default bigrams**.
+     - Added periodic autosave every 25 completed words and common Spanish sentence starters (`hola`, `buenos`, `buenas`, `gracias`, etc.).
+- **Why / Trade-offs:** Deterministic `< 2 ms` Tier 1 autocorrect fixes everyday English and Spanish typos and missing accents immediately on `Space` without waiting on or trusting an LLM to rewrite valid words. Instant `Backspace` undo ensures false positives are fixed in one keystroke and never happen twice.
+- **Outcome:** `feat/phase5a-autocorrect-and-learning`; **19/19 CTest passed (100%) in 22.51 sec**, zero compiler warnings (`94,607` combined dictionary words, `45,000` indexed autocorrect words, `3,928` unambiguous accents).

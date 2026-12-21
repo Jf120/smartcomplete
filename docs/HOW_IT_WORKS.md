@@ -76,15 +76,27 @@ So typing `manan` finds `mañana`, `espan` finds `Español`, and `informac` find
 
 | Strategy | File | How it works |
 |---|---|---|
-| **Bigrams** | `ngram.{h,cpp}` | Hash map of `previous_word -> [(next_word, frequency)]`. Fires immediately after pressing `Space`. |
+| **Bigrams** | `ngram.{h,cpp}` | Hash map of `previous_word -> [(next_word, frequency)]`. Fires immediately after pressing `Space`. Personal bigrams (`user_ngram_`, weight `500`) overtake generic system bigrams (`weight 12`) after 3 uses. |
 | **Phrases** | `phrase.{h,cpp}` | Multi-word triggers like `looking forward` → `to hearing from` or `buenos` → `días`. |
 | **Grammar rules** | `grammar_rules.{h,cpp}` | O(1) hash-indexed contextual rules loaded from `data/` (no hardcoded rules in C++). |
-| **Typo correction** | `dictionary.{h,cpp}` | Edit-distance lookup plus a curated typo map (trimmed of false positives). |
+| **Typo correction & AutoCorrect** | `autocorrect.{h,cpp}` | Length-bucketed **QWERTY-weighted Damerau-Levenshtein** distance + unambiguous Spanish accent restoration. Runs on `Space` (and feeds the popup via `is_correction`), with strict safety gates and immediate `Backspace` undo. |
 | **Emoji shortcodes** | `emoji.{h,cpp}` | `:smile` → 😊 across 303 entries. |
-| **Personal learning** | `predictor.cpp` | Counts every word you accept with `Tab`, persists it to disk, and boosts its score heavily over static defaults. |
+| **Personal learning** | `predictor.cpp` | Counts accepted words & bigrams, autosaves every 25 words, and persists `never_autocorrect.txt` immediately whenever you undo an autocorrect. |
 
-### 3.4 Data-Driven Bilingual Design
-English (`data/dict/en_US.txt`, `en_freq.txt`, `en_bigrams.txt`, `en_phrases.txt`) and Spanish (`data/dict/es_ES.txt`, `es_freq.txt`, `es_bigrams.txt`, `es_phrases.txt`) are loaded together when `"languages": ["en", "es"]` is set. No code changes are needed to add another Latin-script language.
+### 3.4 How Automatic Autocorrect Works (`autocorrect.{h,cpp}`)
+Instead of asking an LLM to rewrite what you typed (slow and prone to hallucinating valid words), SmartComplete runs a deterministic C++17 corrector in `< 2 ms` when you press `Space`:
+1. **Safety gate:** Immediately skips words under 3 characters, ALL-CAPS acronyms (`API`, `NPU`), `camelCase`, words with digits/symbols, anything in `never_autocorrect.txt`, or words already valid in EN, ES, or your personal dictionary.
+2. **Unambiguous accent restoration:** Restores missing Spanish accents (`tambien`→`también`, `manana`→`mañana`, `informacion`→`información`, `espanol`→`español`) *only* when the ASCII spelling isn't a separate valid word — ambiguous pairs like `esta`/`está`, `si`/`sí`, `mas`/`más`, `como`/`cómo`, and `que`/`qué` are never blindly rewritten.
+3. **QWERTY-weighted Damerau-Levenshtein distance:** Compares against length-bucketed high-frequency candidates with realistic typing costs:
+   - Same base letter / accent (`a`↔`á`, `n`↔`ñ`): **`0.15`**
+   - Doubled-letter insert/delete (`helo`→`hello`, `mispelling`→`misspelling`): **`0.55`**
+   - Adjacent QWERTY key substitution: **`0.65`**
+   - Adjacent transposition (`teh`→`the`, `porqeu`→`porque`, `recieve`→`receive`): **`0.75`**
+   - Other edits: **`1.0`**
+4. **Immediate `Backspace` undo:** If an autocorrection ever guesses wrong, pressing `Backspace` right away reverts to the exact original text (via Fcitx5 `SurroundingText`), adds the word to `~/.local/share/linuxcomplete/user/never_autocorrect.txt`, learns it, and saves immediately.
+
+### 3.5 Data-Driven Bilingual Design
+English (`data/dict/en_US.txt`, `en_freq.txt` — 25,328 calibrated entries, `en_bigrams.txt`, `en_phrases.txt`) and Spanish (`data/dict/es_ES.txt` — 25,001 words, `es_freq.txt`, `es_bigrams.txt` — 501 conversational bigrams, `es_phrases.txt`) are loaded together (`94,607` combined Trie words) when `"languages": ["en", "es"]` is set. Regenerate reproducibly with `scripts/build_bilingual_data.py`.
 
 ---
 
@@ -190,6 +202,7 @@ Intel NPU 4 silicon (6 compute tiles, Lunar Lake)
 | **XCompose / `Multi_key`** | Key-sequence composer for accents & custom macros (`Shift+CapsLock`) | [src/engine/engine.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/engine/engine.cpp) |
 | **JSON config + env overrides** | Runtime tuning loaded from `~/.config/linuxcomplete/linuxcomplete.conf` | [src/engine/engine_config.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/engine/engine_config.cpp) |
 | **Prefix Trie** | Tree structure for fast prefix lookups with EN/ES accent branching | [src/predictor/trie.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/predictor/trie.cpp) |
+| **QWERTY AutoCorrector** | Weighted Damerau-Levenshtein typo/accent fixer with `Backspace` undo | [src/predictor/autocorrect.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/predictor/autocorrect.cpp) |
 | **UTF-8 diacritic folding** | Maps `á/é/í/ó/ú/ü/ñ` to ASCII for matching while keeping accents | [src/predictor/text_utils.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/predictor/text_utils.cpp) |
 | **Rolling context buffer** | UTF-8-safe sliding window of ~150 recent characters | [src/predictor/context_buffer.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/predictor/context_buffer.cpp) |
 | **`libcurl` keep-alive & cancellation** | Persistent HTTP client with generation counter abort | [src/predictor/ai_reranker.cpp](file:///home/jf120/Documents/projects/smartcomplete/src/predictor/ai_reranker.cpp) |

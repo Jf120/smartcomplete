@@ -84,6 +84,14 @@ private:
         bool merge_previous_word = false;
         std::string replacement;
     };
+    struct PendingAutocorrectUndo {
+        bool active = false;
+        fcitx::ICUUID ic_uuid{};
+        std::string original;
+        std::string replacement;
+        bool merged_previous = false;
+        std::string prev_word;
+    };
 
     fcitx::Instance* instance_;
     std::unique_ptr<Predictor> predictor_;
@@ -98,6 +106,7 @@ private:
     std::string last_logged_bypass_reason_;
     MainLoopDispatcher main_loop_dispatcher_;
     ComposeHooks compose_hooks_;
+    PendingAutocorrectUndo pending_undo_;
     int selected_index_ = -1;
     std::vector<Candidate> current_candidates_;  // Cached filtered candidates
 

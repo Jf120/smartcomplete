@@ -1,9 +1,11 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
 #include <unordered_map>
+#include "predictor/autocorrect.h"
 #include "predictor/trie.h"
 #include "predictor/dictionary.h"
 #include "predictor/ngram.h"
@@ -22,6 +24,7 @@ struct PredictorConfig {
     // dictionary word: only show extensions that are clearly meaningful.
     int complete_word_extension_min_score = 150;
     bool learn_new_words = true;
+    bool auto_correct_enabled = true;
     bool ai_rerank_enabled = false;
     bool ai_smart_fallback = true;
     bool ai_debug_logging = false;
@@ -77,6 +80,9 @@ public:
     // Get emoji suggestions for :shortcode prefix
     std::vector<Candidate> predict_emoji(const std::string& prefix) const;
     void learn_word(const std::string& word);
+    std::optional<std::string> auto_correct(const std::string& word) const;
+    void reject_autocorrect(const std::string& original_word);
+    bool is_never_autocorrect(const std::string& word) const;
     void replace_current_word(const std::string& word);
     void replace_last_committed_and_current(const std::string& word);
     void save();
@@ -107,6 +113,7 @@ public:
 private:
     PredictorConfig config_;
     Dictionary dictionary_;
+    AutoCorrector autocorrect_;
     NgramModel system_ngram_;
     NgramModel user_ngram_;
     PhraseModel phrase_model_;
@@ -116,6 +123,8 @@ private:
     std::string last_word_;
     std::string user_ngram_path_;
     std::string user_freq_path_;
+    std::string never_autocorrect_path_;
+    int completed_since_save_ = 0;
     bool sentence_start_ = true;
 
     // User word frequency tracker — most used words get priority

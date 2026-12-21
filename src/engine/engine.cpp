@@ -148,6 +148,7 @@ void LinuxCompleteEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::Inpu
     if (predictor_) predictor_->clear_buffer();
     reset_context_and_generation();
     has_active_ic_ = false;
+    pending_undo_.active = false;
     current_candidates_.clear();
     clear_state(event.inputContext());
 }
@@ -157,6 +158,7 @@ void LinuxCompleteEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputCont
     if (predictor_) predictor_->clear_buffer();
     reset_context_and_generation();
     has_active_ic_ = false;
+    pending_undo_.active = false;
     current_candidates_.clear();
     clear_state(event.inputContext());
 }
@@ -299,6 +301,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     if (!has_active_ic_ || active_ic_uuid_ != ic->uuid()) {
         active_ic_uuid_ = ic->uuid();
         has_active_ic_ = true;
+        pending_undo_.active = false;
         if (predictor_) predictor_->on_sentence_boundary();
         reset_context_and_generation();
     }
@@ -511,15 +514,40 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     // ── Backspace ──
     if (key.check(FcitxKey_BackSpace)) {
         if (!predictor_->buffer().empty()) {
+            pending_undo_.active = false;
             predictor_->pop_char();
             update_candidates(ic);
             event.filterAndAccept();
+        } else if (pending_undo_.active && pending_undo_.ic_uuid == ic->uuid() &&
+                   ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
+                   ic->surroundingText().isValid()) {
+            const auto del =
+                static_cast<unsigned int>(fcitx::utf8::length(pending_undo_.replacement)) + 1u;
+            const std::string restore =
+                pending_undo_.merged_previous
+                    ? (pending_undo_.prev_word + " " + pending_undo_.original)
+                    : pending_undo_.original;
+            ic->deleteSurroundingText(-static_cast<int>(del), del);
+            ic->commitString(restore);
+            if (!sensitive) {
+                context_buffer_.replace_suffix(del, restore);
+                predictor_->reject_autocorrect(pending_undo_.original);
+            }
+            bump_generation();
+            pending_undo_.active = false;
+            current_candidates_.clear();
+            clear_state(ic);
+            event.filterAndAccept();
         } else {
+            pending_undo_.active = false;
             context_buffer_.pop_char();
             bump_generation();
         }
         return;
     }
+
+    // Any key other than immediate Backspace clears the pending autocorrect undo.
+    pending_undo_.active = false;
 
     // ── Letter input ──
     std::string ch;
@@ -687,7 +715,7 @@ void LinuxCompleteEngine::update_candidates(fcitx::InputContext* ic) {
     if (predictor_->should_predict()) {
         auto candidates = predictor_->predict(buffer);
         for (const auto& c : candidates) {
-            if (c.word == buffer || c.word.length() <= buffer.length()) continue;
+            if (c.word == buffer || (!c.is_correction && c.word.length() <= buffer.length())) continue;
             current_candidates_.push_back(c);
         }
 
@@ -815,7 +843,10 @@ LinuxCompleteEngine::AutoCorrectResult LinuxCompleteEngine::detect_space_autocor
     AutoCorrectResult result;
     if (!predictor_) return result;
 
-    const std::string cur = text_utils::to_lower_ascii(predictor_->buffer());
+    const std::string raw_cur = predictor_->buffer();
+    if (predictor_->is_never_autocorrect(raw_cur)) return result;
+
+    const std::string cur = text_utils::to_lower_ascii(raw_cur);
     const std::string prev = text_utils::to_lower_ascii(predictor_->last_word());
 
     struct ContractionRule { const char* prev; const char* cur; bool merge; const char* replacement; };
@@ -836,6 +867,15 @@ LinuxCompleteEngine::AutoCorrectResult LinuxCompleteEngine::detect_space_autocor
             return result;
         }
     }
+
+    if (predictor_->config().auto_correct_enabled) {
+        if (auto corrected = predictor_->auto_correct(raw_cur)) {
+            result.applied = true;
+            result.merge_previous_word = false;
+            result.replacement = *corrected;
+            return result;
+        }
+    }
     return result;
 }
 
@@ -843,6 +883,8 @@ bool LinuxCompleteEngine::apply_space_autocorrect(fcitx::InputContext* ic, bool&
     swallow_space = false;
     if (!predictor_ || predictor_->buffer().empty()) return false;
 
+    const std::string original = predictor_->buffer();
+    const bool sensitive = is_sensitive_field(ic);
     auto correction = detect_space_autocorrect();
     if (!correction.applied) return false;
 
@@ -857,19 +899,23 @@ bool LinuxCompleteEngine::apply_space_autocorrect(fcitx::InputContext* ic, bool&
         const auto del = static_cast<unsigned int>(fcitx::utf8::length(prev_word)) + 1u;
         ic->deleteSurroundingText(-static_cast<int>(del), del);
         ic->commitString(correction.replacement + " ");
-        if (!is_sensitive_field(ic)) {
+        if (!sensitive) {
             context_buffer_.replace_suffix(del, correction.replacement + " ");
         }
         predictor_->replace_last_committed_and_current(correction.replacement);
+        pending_undo_ = {true, ic->uuid(), original, correction.replacement, true, prev_word};
         swallow_space = true;
         return true;
     }
 
+    // In sensitive fields, skip general dictionary autocorrect (allow contraction fixes only?
+    // Keep sensitive fields completely free of autocorrect learning/undo persistence.)
+    if (sensitive) return false;
+
     ic->commitString(correction.replacement + " ");
-    if (!is_sensitive_field(ic)) {
-        context_buffer_.append(correction.replacement + " ");
-    }
+    context_buffer_.append(correction.replacement + " ");
     predictor_->replace_current_word(correction.replacement);
+    pending_undo_ = {true, ic->uuid(), original, correction.replacement, false, ""};
     swallow_space = true;
     return true;
 }
