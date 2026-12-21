@@ -51,6 +51,7 @@ struct PredictorConfig {
     // pure pass-through). Default list covers common terminal emulators and shells.
     std::vector<std::string> disabled_programs = {
         "kitty", "alacritty", "foot", "wezterm", "wezterm-gui",
+        "ghostty", "com.mitchellh.ghostty", "org.omarchy.",
         "xterm", "urxvt", "rxvt", "st",
         "gnome-terminal", "gnome-terminal-server",
         "konsole", "xfce4-terminal", "lxterminal",
