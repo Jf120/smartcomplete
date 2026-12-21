@@ -1,5 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/inputmethodengine.h>
@@ -7,8 +13,9 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/candidatelist.h>
-#include <vector>
 
+#include "predictor/ai_reranker.h"
+#include "predictor/context_buffer.h"
 #include "predictor/predictor.h"
 
 namespace linuxcomplete {
@@ -29,6 +36,8 @@ private:
 // Main engine class
 class LinuxCompleteEngine : public fcitx::InputMethodEngineV2 {
 public:
+    using MainLoopDispatcher = std::function<void(std::function<void()>)>;
+
     LinuxCompleteEngine(fcitx::Instance* instance);
     ~LinuxCompleteEngine() override;
 
@@ -56,6 +65,11 @@ public:
 
     fcitx::Instance* instance() { return instance_; }
 
+    // Inspection & test hooks
+    const std::string& context_text() const { return context_buffer_.text(); }
+    uint64_t current_generation() const { return generation_.load(std::memory_order_acquire); }
+    void set_main_loop_dispatcher_for_test(MainLoopDispatcher dispatcher);
+
 private:
     struct AutoCorrectResult {
         bool applied = false;
@@ -65,15 +79,33 @@ private:
 
     fcitx::Instance* instance_;
     std::unique_ptr<Predictor> predictor_;
+    RollingContextBuffer context_buffer_;
+    std::unique_ptr<AsyncAiReranker> async_reranker_;
+    std::atomic<uint64_t> generation_{0};
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    bool has_active_ic_ = false;
+    fcitx::ICUUID active_ic_uuid_{};
+    MainLoopDispatcher main_loop_dispatcher_;
     int selected_index_ = -1;
     std::vector<Candidate> current_candidates_;  // Cached filtered candidates
 
+    uint64_t bump_generation();
+    void reset_context_and_generation();
     void update_candidates(fcitx::InputContext* ic);
     void update_next_word_candidates(fcitx::InputContext* ic);
+    fcitx::Text build_preedit_text(const std::string& buffer,
+                                   const std::vector<Candidate>& candidates) const;
+    void schedule_async_rerank(fcitx::InputContext* ic,
+                               uint64_t gen,
+                               std::vector<Candidate> candidates,
+                               AiRerankRequest request,
+                               std::string expected_buffer,
+                               bool next_word_mode);
     void show_candidate_list(fcitx::InputContext* ic, const fcitx::Text& preedit);
     void clear_state(fcitx::InputContext* ic);
-    bool bypass_url_field(fcitx::InputContext* ic);
+    bool bypass_protected_field(fcitx::InputContext* ic);
     bool is_letter_key(const fcitx::Key& key, std::string& ch) const;
+    bool is_cursor_jump_key(const fcitx::Key& key) const;
     AutoCorrectResult detect_space_autocorrect() const;
     bool apply_space_autocorrect(fcitx::InputContext* ic, bool& swallow_space);
 };

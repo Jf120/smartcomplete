@@ -1,5 +1,4 @@
 #include "predictor/predictor.h"
-#include "predictor/ai_reranker.h"
 #include "predictor/grammar_rules.h"
 #include "predictor/text_utils.h"
 #include <iostream>
@@ -270,19 +269,7 @@ std::vector<Candidate> Predictor::predict(const std::string& prefix) const {
         results.resize(config_.max_candidates);
     }
 
-    auto filtered = filter_candidates(prefix, std::move(results));
-    AiReranker reranker({config_.ai_rerank_enabled,
-                         config_.ai_smart_fallback,
-                         config_.ai_debug_logging,
-                         config_.ai_model,
-                         config_.ai_timeout_ms,
-                         config_.ai_uncertainty_gap_threshold,
-                         static_cast<size_t>(std::max(1, config_.ai_max_cache_entries)),
-                         config_.ai_api_base,
-                         config_.ai_api_key_env,
-                         config_.ai_api_key_file});
-    return reranker.rerank(filtered,
-                           {prefix, previous_word_, last_word_, sentence_start_, false});
+    return filter_candidates(prefix, std::move(results));
 }
 
 std::vector<Candidate> Predictor::filter_candidates(const std::string& prefix,
@@ -499,18 +486,7 @@ std::vector<Candidate> Predictor::predict_next_word() const {
         }
     }
 
-    AiReranker reranker({config_.ai_rerank_enabled,
-                         config_.ai_smart_fallback,
-                         config_.ai_debug_logging,
-                         config_.ai_model,
-                         config_.ai_timeout_ms,
-                         config_.ai_uncertainty_gap_threshold,
-                         static_cast<size_t>(std::max(1, config_.ai_max_cache_entries)),
-                         config_.ai_api_base,
-                         config_.ai_api_key_env,
-                         config_.ai_api_key_file});
-    return reranker.rerank(results,
-                           {"", previous_word_, last_word_, sentence_start_, true});
+    return results;
 }
 
 std::vector<Candidate> Predictor::predict_emoji(const std::string& prefix) const {

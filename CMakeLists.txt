@@ -16,6 +16,9 @@ if(NOT nlohmann_json_FOUND)
     pkg_check_modules(NLOHMANN_JSON REQUIRED nlohmann_json)
 endif()
 
+find_package(CURL REQUIRED)
+find_package(Threads REQUIRED)
+
 # Include Fcitx5 macros
 include("${FCITX_INSTALL_CMAKECONFIG_DIR}/Fcitx5Utils/Fcitx5CompilerSettings.cmake" OPTIONAL)
 
@@ -40,6 +43,7 @@ add_library(linuxcomplete_predictor STATIC
     src/predictor/trie.cpp
     src/predictor/predictor.cpp
     src/predictor/ai_reranker.cpp
+    src/predictor/context_buffer.cpp
     src/predictor/dictionary.cpp
     src/predictor/ngram.cpp
     src/predictor/grammar_rules.cpp
@@ -55,6 +59,10 @@ if(nlohmann_json_FOUND)
 else()
     target_include_directories(linuxcomplete_predictor PUBLIC ${NLOHMANN_JSON_INCLUDE_DIRS})
 endif()
+target_link_libraries(linuxcomplete_predictor PUBLIC
+    CURL::libcurl
+    Threads::Threads
+)
 
 # Fcitx5 addon
 add_library(linuxcomplete MODULE
@@ -208,3 +216,21 @@ add_executable(linuxcomplete_engine_shortcuts_test
 target_link_libraries(linuxcomplete_engine_shortcuts_test PRIVATE Fcitx5::Core linuxcomplete_predictor)
 add_test(NAME linuxcomplete_engine_shortcuts_regression COMMAND linuxcomplete_engine_shortcuts_test)
 set_tests_properties(linuxcomplete_engine_shortcuts_regression PROPERTIES TIMEOUT 60)
+
+add_executable(linuxcomplete_context_buffer_test tests/context_buffer_test.cpp)
+target_link_libraries(linuxcomplete_context_buffer_test PRIVATE linuxcomplete_predictor)
+add_test(NAME linuxcomplete_context_buffer COMMAND linuxcomplete_context_buffer_test)
+
+add_executable(linuxcomplete_async_ai_reranker_test tests/async_ai_reranker_test.cpp)
+target_link_libraries(linuxcomplete_async_ai_reranker_test PRIVATE linuxcomplete_predictor)
+add_test(NAME linuxcomplete_async_ai_reranker COMMAND linuxcomplete_async_ai_reranker_test)
+set_tests_properties(linuxcomplete_async_ai_reranker PROPERTIES TIMEOUT 60)
+
+add_executable(linuxcomplete_engine_phase2_test
+    tests/engine_phase2_regression.cpp
+    src/engine/engine.cpp
+    src/engine/engine_config.cpp
+)
+target_link_libraries(linuxcomplete_engine_phase2_test PRIVATE Fcitx5::Core linuxcomplete_predictor)
+add_test(NAME linuxcomplete_engine_phase2_regression COMMAND linuxcomplete_engine_phase2_test)
+set_tests_properties(linuxcomplete_engine_phase2_regression PROPERTIES TIMEOUT 60)

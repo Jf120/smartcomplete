@@ -1,9 +1,9 @@
 #include "predictor/ai_reranker.h"
 
+#include <curl/curl.h>
+
 #include <algorithm>
-#include <array>
 #include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -13,30 +13,68 @@
 #include <sstream>
 #include <unordered_map>
 
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
 namespace linuxcomplete {
 
-// ---------------------------------------------------------------------------
-// RAII guard: removes a temp file on destruction.
-// ---------------------------------------------------------------------------
 namespace {
 
-struct TempFileGuard {
-    std::string path;
-    TempFileGuard() = default;
-    explicit TempFileGuard(std::string p) : path(std::move(p)) {}
-    ~TempFileGuard() {
-        if (!path.empty()) {
-            std::filesystem::remove(path);
-        }
+constexpr std::size_t kMaxResponseBytes = 256 * 1024;
+
+void ensure_curl_global_init() {
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+
+struct CurlSlistGuard {
+    curl_slist* list = nullptr;
+    ~CurlSlistGuard() {
+        if (list) curl_slist_free_all(list);
     }
-    TempFileGuard(const TempFileGuard&) = delete;
-    TempFileGuard& operator=(const TempFileGuard&) = delete;
+    CurlSlistGuard() = default;
+    CurlSlistGuard(const CurlSlistGuard&) = delete;
+    CurlSlistGuard& operator=(const CurlSlistGuard&) = delete;
 };
+
+struct CurlHandleGuard {
+    CURL* handle = nullptr;
+    explicit CurlHandleGuard(CURL* h) : handle(h) {}
+    ~CurlHandleGuard() {
+        if (handle) curl_easy_cleanup(handle);
+    }
+    CurlHandleGuard(const CurlHandleGuard&) = delete;
+    CurlHandleGuard& operator=(const CurlHandleGuard&) = delete;
+};
+
+struct CurlTransferContext {
+    std::string body;
+    const AiReranker::CancelCheck* is_cancelled = nullptr;
+};
+
+size_t curl_write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<CurlTransferContext*>(userdata);
+    if (ctx->is_cancelled && *ctx->is_cancelled && (*ctx->is_cancelled)()) {
+        return 0;
+    }
+    const size_t total = size * nmemb;
+    if (ctx->body.size() + total > kMaxResponseBytes) {
+        return 0;
+    }
+    ctx->body.append(ptr, total);
+    return total;
+}
+
+int curl_xferinfo_callback(void* clientp,
+                           curl_off_t /*dltotal*/,
+                           curl_off_t /*dlnow*/,
+                           curl_off_t /*ultotal*/,
+                           curl_off_t /*ulnow*/) {
+    auto* ctx = static_cast<CurlTransferContext*>(clientp);
+    if (ctx->is_cancelled && *ctx->is_cancelled && (*ctx->is_cancelled)()) {
+        return 1;
+    }
+    return 0;
+}
 
 // ---------------------------------------------------------------------------
 // Thread-safe LRU cache (module-level statics behind functions).
@@ -57,79 +95,62 @@ std::deque<std::string>& cache_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Subprocess helper: runs curl via fork/execvp (no shell).
-// Returns captured stdout, or empty string on failure/timeout.
+// Persistent libcurl HTTP/1.1 keep-alive (and optional Unix socket) transport.
 // ---------------------------------------------------------------------------
-std::string exec_curl(const std::vector<std::string>& args, int timeout_seconds) {
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
+std::string perform_http_post(CURL* handle,
+                              const std::string& endpoint,
+                              const std::string& payload,
+                              const std::string& api_key,
+                              const std::string& unix_socket_path,
+                              int timeout_ms,
+                              const AiReranker::CancelCheck& is_cancelled) {
+    if (!handle) return {};
+    if (is_cancelled && is_cancelled()) return {};
+
+    // Preserve libcurl's keep-alive connection pool while clearing per-request options.
+    curl_easy_reset(handle);
+
+    CurlSlistGuard headers;
+    headers.list = curl_slist_append(headers.list, "Content-Type: application/json");
+    headers.list = curl_slist_append(headers.list, "Expect:");
+    std::string auth_header;
+    if (!api_key.empty()) {
+        auth_header = "Authorization: Bearer " + api_key;
+        headers.list = curl_slist_append(headers.list, auth_header.c_str());
+    }
+
+    CurlTransferContext ctx;
+    ctx.is_cancelled = &is_cancelled;
+
+    const long effective_timeout_ms = std::max(50, timeout_ms);
+    const long connect_timeout_ms = std::min<long>(effective_timeout_ms, 1000);
+
+    curl_easy_setopt(handle, CURLOPT_URL, endpoint.c_str());
+    curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.list);
+    curl_easy_setopt(handle, CURLOPT_POST, 1L);
+    curl_easy_setopt(handle, CURLOPT_POSTFIELDS, payload.data());
+    curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
+    curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(handle, CURLOPT_NOPROXY,
+                     unix_socket_path.empty() ? "127.0.0.1,localhost,::1,[::1]" : "*");
+    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, effective_timeout_ms);
+    curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_ms);
+    curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, curl_write_callback);
+    curl_easy_setopt(handle, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, curl_xferinfo_callback);
+    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &ctx);
+
+    if (!unix_socket_path.empty()) {
+        curl_easy_setopt(handle, CURLOPT_UNIX_SOCKET_PATH, unix_socket_path.c_str());
+    }
+
+    const CURLcode rc = curl_easy_perform(handle);
+    if (rc != CURLE_OK) {
         return {};
     }
-
-    const pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return {};
-    }
-
-    if (pid == 0) {
-        // Child: redirect stdout to pipe write-end, exec curl.
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        // Suppress stderr in child.
-        const int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        close(pipefd[1]);
-
-        // Build argv for execvp.
-        std::vector<const char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& arg : args) {
-            argv.push_back(arg.c_str());
-        }
-        argv.push_back(nullptr);
-
-        execvp(argv[0], const_cast<char* const*>(argv.data()));
-        _exit(127);
-    }
-
-    // Parent: read stdout from pipe read-end.
-    close(pipefd[1]);
-
-    std::string output;
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        output.append(buf, static_cast<size_t>(n));
-    }
-    close(pipefd[0]);
-
-    // Wait for child with timeout.
-    int status = 0;
-    int waited = 0;
-    while (waited < timeout_seconds * 1000) {
-        const pid_t result = waitpid(pid, &status, WNOHANG);
-        if (result == pid) {
-            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                return output;
-            }
-            return {};
-        }
-        if (result < 0) {
-            return {};
-        }
-        usleep(50000); // 50ms
-        waited += 50;
-    }
-
-    // Timeout: kill child.
-    kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
-    return {};
+    return std::move(ctx.body);
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +218,22 @@ ResolvedCredentials resolve_credentials(const AiRerankerConfig& config) {
     return out;
 }
 
+std::string compose_endpoint(const std::string& api_base, const std::string& unix_socket_path) {
+    if (!unix_socket_path.empty() &&
+        (api_base.empty() || api_base == "https://api.openai.com/v1")) {
+        return "http://localhost/v1/chat/completions";
+    }
+    std::string base = api_base;
+    while (!base.empty() && base.back() == '/') {
+        base.pop_back();
+    }
+    return base + "/chat/completions";
+}
+
+bool starts_with(const std::string& text, const char* prefix) {
+    return text.rfind(prefix, 0) == 0;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -205,25 +242,67 @@ ResolvedCredentials resolve_credentials(const AiRerankerConfig& config) {
 
 AiReranker::AiReranker(AiRerankerConfig config) : config_(std::move(config)) {}
 
+bool AiReranker::is_local_endpoint(const std::string& api_base,
+                                   const std::string& unix_socket_path) {
+    if (!unix_socket_path.empty()) return true;
+    return starts_with(api_base, "http://127.0.0.1") ||
+           starts_with(api_base, "http://localhost") ||
+           starts_with(api_base, "http://[::1]") ||
+           starts_with(api_base, "https://127.0.0.1") ||
+           starts_with(api_base, "https://localhost") ||
+           starts_with(api_base, "https://[::1]");
+}
+
 bool AiReranker::is_enabled() const {
     if (!config_.enabled) return false;
     const auto creds = resolve_credentials(config_);
     if (creds.force_disabled) return false;  // explicit local-only mode
-    return !creds.api_key.empty();
+    return !creds.api_key.empty() || is_local_endpoint(creds.api_base, config_.unix_socket_path);
+}
+
+std::optional<std::vector<Candidate>> AiReranker::try_cached_rerank(
+    const std::vector<Candidate>& candidates,
+    const AiRerankRequest& request) const {
+    if (!config_.enabled || candidates.size() < 2) {
+        return std::nullopt;
+    }
+
+    const std::string cache_key = build_cache_key(candidates, request, config_.model);
+    std::lock_guard<std::mutex> lock(cache_mutex());
+    auto it = ranking_cache().find(cache_key);
+    if (it == ranking_cache().end()) {
+        return std::nullopt;
+    }
+    log_debug("cache hit");
+    return apply_ranking(candidates, it->second);
 }
 
 std::vector<Candidate> AiReranker::rerank(const std::vector<Candidate>& candidates,
                                           const AiRerankRequest& request) const {
+    auto result = rerank_async_job(candidates, request, {}, nullptr, {});
+    return result ? std::move(*result) : candidates;
+}
+
+std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
+    const std::vector<Candidate>& candidates,
+    const AiRerankRequest& request,
+    const CancelCheck& is_cancelled,
+    void* persistent_curl_handle,
+    const TransportFn& transport_override) const {
     if (!is_enabled() || candidates.size() < 2) {
         if (config_.debug_logging) {
             log_debug("skip: disabled or insufficient candidates");
         }
-        return candidates;
+        return std::nullopt;
+    }
+
+    if (is_cancelled && is_cancelled()) {
+        return std::nullopt;
     }
 
     if (!should_rerank(candidates, request)) {
         log_debug("skip: confidence gating kept local ranking");
-        return candidates;
+        return std::nullopt;
     }
 
     const std::string cache_key = build_cache_key(candidates, request, config_.model);
@@ -236,16 +315,24 @@ std::vector<Candidate> AiReranker::rerank(const std::vector<Candidate>& candidat
         }
     }
 
-    const std::string output_text = request_ranking(candidates, request);
+    if (is_cancelled && is_cancelled()) {
+        return std::nullopt;
+    }
+
+    const std::string output_text =
+        request_ranking(candidates, request, is_cancelled, persistent_curl_handle, transport_override);
+    if (is_cancelled && is_cancelled()) {
+        return std::nullopt;
+    }
     if (output_text.empty()) {
         log_debug("fallback: empty AI response");
-        return candidates;
+        return std::nullopt;
     }
 
     const auto ranked_words = parse_ranked_words(output_text);
     if (ranked_words.empty()) {
         log_debug("fallback: AI response could not be parsed");
-        return candidates;
+        return std::nullopt;
     }
 
     {
@@ -364,6 +451,7 @@ std::string AiReranker::build_cache_key(const std::vector<Candidate>& candidates
                                         const std::string& model) {
     std::ostringstream key;
     key << model << '\n'
+        << request.context_text << '\n'
         << request.prefix << '\n'
         << request.previous_word << '\n'
         << request.last_word << '\n'
@@ -441,14 +529,20 @@ void AiReranker::log_debug(const std::string& message) const {
 }
 
 // ---------------------------------------------------------------------------
-// Sends a reranking request to the OpenAI Chat Completions API.
-// Uses fork/execvp to run curl directly — no shell interpretation.
-// Payload is written to a temp file via the fd from mkstemp (no TOCTOU).
+// Sends a reranking request to the OpenAI-compatible Chat Completions API
+// using persistent libcurl HTTP/1.1 keep-alive (or optional Unix socket).
 // ---------------------------------------------------------------------------
 std::string AiReranker::request_ranking(const std::vector<Candidate>& candidates,
-                                        const AiRerankRequest& request) const {
+                                        const AiRerankRequest& request,
+                                        const CancelCheck& is_cancelled,
+                                        void* persistent_curl_handle,
+                                        const TransportFn& transport_override) const {
     const auto creds = resolve_credentials(config_);
-    if (creds.api_key.empty()) {
+    if (creds.force_disabled) {
+        return {};
+    }
+    const bool local = is_local_endpoint(creds.api_base, config_.unix_socket_path);
+    if (creds.api_key.empty() && !local) {
         return {};
     }
     if (creds.from_file) {
@@ -467,15 +561,16 @@ std::string AiReranker::request_ranking(const std::vector<Candidate>& candidates
     }
 
     const std::string mode = request.next_word_mode ? "next_word" : "prefix";
-    const std::string context_line =
+    std::string context_line =
         "mode=" + mode +
         ", prefix=" + request.prefix +
         ", previous_word=" + request.previous_word +
         ", last_word=" + request.last_word +
         ", sentence_start=" + std::string(request.sentence_start ? "true" : "false");
+    if (!request.context_text.empty()) {
+        context_line += ", context=" + request.context_text;
+    }
 
-    // Chat Completions API payload — model comes from resolved creds
-    // (file-based override wins over static config).
     nlohmann::json payload = {
         {"model", creds.model},
         {"messages", nlohmann::json::array({
@@ -503,65 +598,187 @@ std::string AiReranker::request_ranking(const std::vector<Candidate>& candidates
         {"temperature", 0.3}
     };
 
-    // Write payload to temp file via the fd from mkstemp (no TOCTOU race).
-    std::array<char, 256> temp_name{};
-    std::snprintf(temp_name.data(), temp_name.size(), "/tmp/smartcomplete_ai_XXXXXX");
-    const int fd = mkstemp(temp_name.data());
-    if (fd == -1) {
-        return {};
-    }
-
-    TempFileGuard temp_guard(std::string(temp_name.data()));
     const std::string payload_str = payload.dump();
-    const ssize_t written = write(fd, payload_str.data(), payload_str.size());
-    close(fd);
-
-    if (written < 0 || static_cast<size_t>(written) != payload_str.size()) {
-        return {};
-    }
-
-    // Build curl argv — no shell, direct exec.
-    const int timeout_seconds = std::max(1, config_.timeout_ms / 1000);
-    const std::string auth_header = "Authorization: Bearer " + creds.api_key;
-    const std::string data_arg = "@" + temp_guard.path;
-
-    // Compose the final URL from the resolved base; remove trailing slash
-    // so "https://host/v1" + "/chat/completions" doesn't produce a double slash.
-    std::string base = creds.api_base;
-    while (!base.empty() && base.back() == '/') base.pop_back();
-    const std::string endpoint = base + "/chat/completions";
-
-    std::vector<std::string> curl_args = {
-        "curl", "-sS",
-        "--max-time", std::to_string(timeout_seconds),
-        endpoint,
-        "-H", auth_header,
-        "-H", "Content-Type: application/json",
-        "--data-binary", data_arg
-    };
+    const std::string endpoint = compose_endpoint(creds.api_base, config_.unix_socket_path);
 
     log_debug("sending rerank request to " + endpoint + " (" + std::to_string(candidates.size()) + " candidates)");
-    const std::string response_body = exec_curl(curl_args, timeout_seconds + 2);
+
+    std::string response_body;
+    if (transport_override) {
+        response_body = transport_override(endpoint, payload_str, creds.api_key,
+                                           config_.unix_socket_path, config_.timeout_ms,
+                                           is_cancelled);
+    } else if (persistent_curl_handle) {
+        response_body = perform_http_post(static_cast<CURL*>(persistent_curl_handle),
+                                          endpoint, payload_str, creds.api_key,
+                                          config_.unix_socket_path, config_.timeout_ms,
+                                          is_cancelled);
+    } else {
+        ensure_curl_global_init();
+        CurlHandleGuard guard(curl_easy_init());
+        response_body = perform_http_post(guard.handle, endpoint, payload_str, creds.api_key,
+                                          config_.unix_socket_path, config_.timeout_ms,
+                                          is_cancelled);
+    }
 
     if (response_body.empty()) {
-        log_debug("curl returned empty response (network error or timeout)");
+        log_debug("HTTP transport returned empty response (error, cancelled, or timeout)");
         return {};
     }
 
-    // If OpenAI returned an error object, surface it in the log instead of
-    // silently swallowing it as an "empty response".
+    // Surface API error objects in the debug log instead of silently swallowing them.
     {
         nlohmann::json probe = nlohmann::json::parse(response_body, nullptr, false);
         if (!probe.is_discarded() && probe.contains("error") && probe["error"].is_object()) {
             const auto& err = probe["error"];
             const std::string code = err.value("code", err.value("type", std::string{"unknown"}));
             const std::string message = err.value("message", std::string{"(no message)"});
-            log_debug("OpenAI API error [" + code + "]: " + message);
+            log_debug("AI API error [" + code + "]: " + message);
             return {};
         }
     }
 
     return extract_chat_content(response_body);
+}
+
+// ---------------------------------------------------------------------------
+// AsyncAiReranker implementation
+// ---------------------------------------------------------------------------
+
+AsyncAiReranker::AsyncAiReranker(AiRerankerConfig config,
+                                 AiReranker::TransportFn transport_override)
+    : config_(std::move(config)),
+      reranker_(config_),
+      transport_override_(std::move(transport_override)) {}
+
+AsyncAiReranker::~AsyncAiReranker() {
+    shutdown();
+}
+
+bool AsyncAiReranker::is_enabled() const {
+    return reranker_.is_enabled();
+}
+
+bool AsyncAiReranker::should_rerank(const std::vector<Candidate>& candidates,
+                                    const AiRerankRequest& request) const {
+    return reranker_.should_rerank(candidates, request);
+}
+
+std::optional<std::vector<Candidate>> AsyncAiReranker::try_cached_rerank(
+    const std::vector<Candidate>& candidates,
+    const AiRerankRequest& request) const {
+    return reranker_.try_cached_rerank(candidates, request);
+}
+
+void AsyncAiReranker::submit(uint64_t generation,
+                             std::vector<Candidate> candidates,
+                             AiRerankRequest request,
+                             CompletionCallback on_complete) {
+    if (stop_.load(std::memory_order_acquire)) return;
+
+    const auto ready_at =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, config_.debounce_ms));
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_.load(std::memory_order_acquire)) return;
+        const uint64_t current = latest_generation_.load(std::memory_order_relaxed);
+        if (generation < current) return;
+        latest_generation_.store(generation, std::memory_order_release);
+
+        if (!worker_started_) {
+            worker_started_ = true;
+            worker_ = std::thread([this]() { worker_loop(); });
+        }
+
+        pending_ = PendingJob{
+            generation,
+            std::move(candidates),
+            std::move(request),
+            ready_at,
+            std::move(on_complete),
+        };
+    }
+    cv_.notify_one();
+}
+
+void AsyncAiReranker::cancel(uint64_t new_generation) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint64_t current = latest_generation_.load(std::memory_order_relaxed);
+        if (new_generation > current) {
+            latest_generation_.store(new_generation, std::memory_order_release);
+        }
+        pending_.reset();
+    }
+    cv_.notify_one();
+}
+
+void AsyncAiReranker::shutdown() {
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_.store(true, std::memory_order_release);
+        latest_generation_.fetch_add(1, std::memory_order_release);
+        pending_.reset();
+        if (worker_started_ && worker_.joinable()) {
+            to_join = std::move(worker_);
+        }
+    }
+    cv_.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+void AsyncAiReranker::worker_loop() {
+    CURL* curl_handle = nullptr;
+    if (!transport_override_) {
+        ensure_curl_global_init();
+        curl_handle = curl_easy_init();
+    }
+    CurlHandleGuard guard(curl_handle);
+
+    while (true) {
+        PendingJob job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() {
+                return stop_.load(std::memory_order_acquire) || pending_.has_value();
+            });
+            if (stop_.load(std::memory_order_acquire)) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now < pending_->ready_at) {
+                const auto deadline = pending_->ready_at;
+                cv_.wait_until(lock, deadline, [this, deadline]() {
+                    return stop_.load(std::memory_order_acquire) ||
+                           !pending_.has_value() ||
+                           pending_->ready_at != deadline;
+                });
+                continue;
+            }
+            job = std::move(*pending_);
+            pending_.reset();
+        }
+
+        const auto is_cancelled = [this, gen = job.generation]() {
+            return stop_.load(std::memory_order_acquire) ||
+                   latest_generation_.load(std::memory_order_acquire) != gen;
+        };
+
+        if (is_cancelled()) continue;
+
+        auto ranked = reranker_.rerank_async_job(
+            job.candidates, job.request, is_cancelled, guard.handle, transport_override_);
+
+        if (is_cancelled() || !ranked.has_value()) continue;
+
+        if (job.on_complete) {
+            job.on_complete(job.generation, std::move(*ranked));
+        }
+    }
 }
 
 } // namespace linuxcomplete

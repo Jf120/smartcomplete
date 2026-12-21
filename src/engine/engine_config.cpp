@@ -37,9 +37,17 @@ void load_predictor_config_from_file(const std::filesystem::path& path, Predicto
     read_str("ai_api_key_env", config.ai_api_key_env);
     read_str("ai_api_key_file", config.ai_api_key_file);
     read_int("ai_timeout_ms", config.ai_timeout_ms);
+    read_int("ai_debounce_ms", config.ai_debounce_ms);
+    read_str("ai_unix_socket_path", config.ai_unix_socket_path);
     read_int("ai_uncertainty_gap_threshold", config.ai_uncertainty_gap_threshold);
     if (parsed.contains("ai_max_cache_entries") && parsed["ai_max_cache_entries"].is_number_integer()) {
         config.ai_max_cache_entries = parsed["ai_max_cache_entries"].get<std::size_t>();
+    }
+    if (parsed.contains("context_buffer_max_chars") && parsed["context_buffer_max_chars"].is_number_integer()) {
+        const auto val = parsed["context_buffer_max_chars"].get<int>();
+        if (val >= 0) {
+            config.context_buffer_max_chars = static_cast<std::size_t>(val);
+        }
     }
 
     // disabled_programs: "replace" replaces the default list, "extend" appends to it.
@@ -76,10 +84,17 @@ void apply_predictor_env_overrides(PredictorConfig& config) {
     env_bool("LINUXCOMPLETE_AI_SMART_FALLBACK", config.ai_smart_fallback);
     env_bool("LINUXCOMPLETE_AI_DEBUG", config.ai_debug_logging);
     env_int("LINUXCOMPLETE_AI_TIMEOUT_MS", config.ai_timeout_ms);
+    env_int("LINUXCOMPLETE_AI_DEBOUNCE_MS", config.ai_debounce_ms);
     env_int("LINUXCOMPLETE_AI_GAP_THRESHOLD", config.ai_uncertainty_gap_threshold);
 
     if (const char* model = std::getenv("LINUXCOMPLETE_AI_MODEL")) {
         config.ai_model = model;
+    }
+    if (const char* api_base = std::getenv("LINUXCOMPLETE_AI_API_BASE")) {
+        config.ai_api_base = api_base;
+    }
+    if (const char* unix_socket = std::getenv("LINUXCOMPLETE_AI_UNIX_SOCKET")) {
+        config.ai_unix_socket_path = unix_socket;
     }
     if (const char* cache = std::getenv("LINUXCOMPLETE_AI_MAX_CACHE_ENTRIES")) {
         try { config.ai_max_cache_entries = std::stoi(cache); } catch (...) {}

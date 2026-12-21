@@ -7,7 +7,9 @@ Evolve this fork of `ekremx25/smartcomplete` into a **Hex Keyboard–style**, sy
 - **Tier 2 (async, non-blocking, debounced ~80–120 ms):** Rolling ~150-char context buffer calling a persistent local small transformer (`SmolLM2-135M` or `Qwen2.5-0.5B` Q4 via `llama-server` with KV-cache reuse, or OpenVINO on Intel NPU) for next-word / 1–3 word continuations and bilingual **EN/ES** support.
 
 Full architecture and 4-phase roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
-Dated engineering log: [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md).
+Engineering diary:
+- [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md)
+- [`docs/diary/2026-12-21-phase2-rolling-context-and-async-client.md`](diary/2026-12-21-phase2-rolling-context-and-async-client.md)
 
 ## Repo State
 
@@ -15,32 +17,45 @@ Dated engineering log: [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026
 - **Remotes:**
   - `origin` → `https://github.com/Jf120/smartcomplete.git`
   - `upstream` → `https://github.com/ekremx25/smartcomplete.git`
-- **Current branch:** `feat/ux-tweaks` (branched from `main`; **working tree has uncommitted changes** ready to install/test live and commit).
-- **Verified status:** `cmake --build build -j"$(nproc)" && ctest --test-dir build --output-on-failure` → **13/13 passed (100%) in 4.06 sec**.
+- **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
+- **Current branch:** `feat/phase2-async-context` (Phase 2 complete and committed locally; not pushed yet).
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **16/16 passed (100%) in 7.05 sec**.
 
 ## What Is Done
 
-### Environment & Omarchy Integration
-- Installed build dependency `nlohmann-json`.
-- Built and installed baseline to `/usr` (re-install needed after `feat/ux-tweaks` build — see below).
-- Enabled `linuxcomplete` in `~/.config/fcitx5/profile` (`DefaultIM=linuxcomplete`, `Groups/0/Items/1=linuxcomplete`).
-- Pre-configured `~/.config/linuxcomplete/linuxcomplete.conf` with `disabled_programs_extend`: `["ghostty", "antigravity", "antigravity-ide", "nvim", "vim"]`.
+### Phase 1 & UX Tweaks (merged into `main` at `310e980`)
+- Installed build dependency `nlohmann-json`, enabled `linuxcomplete` in `~/.config/fcitx5/profile`, and configured `~/.config/linuxcomplete/linuxcomplete.conf` with `disabled_programs_extend`: `["ghostty", "antigravity", "antigravity-ide", "nvim", "vim"]`.
+- `Tab`-only accept (`Enter` commits raw buffer and passes `Return` through as a newline).
+- Removed 11 false-positive / shorthand entries from `data/rules/en_typo_map.txt`.
+- Increased personal word/bigram learning weights (`ngram.cpp` `+2` → `+10`, `learn_word` `5` → `25`, `record_user_word` `1` → `5`, completion boost `1` → `3`).
 
-### Changes on `feat/ux-tweaks` (uncommitted)
-1. **`Tab`-only accept (`Enter` always inserts a newline):**
-   - `src/engine/engine.cpp` (~lines 216–239): split `Tab` and `Enter` so `Enter` commits raw buffer, clears candidates, and passes `Return` through unconsumed.
-   - `tests/engine_shortcuts_regression.cpp` (~lines 155–208, ~289–292): updated `compact_list()` and mode `1` of `committed_text_replaces_preedit()` to verify `Tab`-only accept and `Return` pass-through.
-2. **Cleaned false-positive typo rules:**
-   - `data/rules/en_typo_map.txt`: removed 11 valid-word / aggressive shorthand entries (`advise`, `bc`, `mount`, `msg`, `pic`, `prob`, `ques`, `rn`, `tho`, `ur`, `yr`). Kept genuine typos and contractions.
-3. **Faster personal learning:**
-   - `src/predictor/ngram.cpp` (line 94): bigram step `+2` → `+10`.
-   - `src/predictor/predictor.cpp` (~lines 536–541, ~657–659): `learn_word` trie insert `5` → `25`, `record_user_word` `1` → `5`, completion boost `1` → `3`.
-   - `tests/predictor_learning_regression.cpp` (~lines 96–101): updated expected bigram counts `2` → `10`.
+### Phase 2 — Rolling Context & Async Non-Blocking Client (`feat/phase2-async-context`)
+1. **UTF-8 rolling context buffer (`src/predictor/context_buffer.{h,cpp}`):**
+   - Tracks up to `context_buffer_max_chars` (default `150`) UTF-8 codepoints.
+   - Trims on valid codepoint boundaries (safe for Spanish accents `áéíóúñ¿¡`) and drops partial leading words when whitespace exists in the first half of the retained window.
+   - Supports `pop_char()`, `replace_suffix()` (for space contraction merges like `i am` → `I'm `), `with_prefix()`, and `clear()`.
+2. **Persistent `libcurl` HTTP/1.1 keep-alive & Unix socket client (`src/predictor/ai_reranker.{h,cpp}`):**
+   - Removed all `fork()/execvp(curl)` subprocess code and temp files.
+   - Added `CURLOPT_TCP_KEEPALIVE`, `CURLOPT_UNIX_SOCKET_PATH`, `CURLOPT_NOPROXY` (`127.0.0.1,localhost,::1,[::1]` or `*` for Unix sockets), and `CURLOPT_XFERINFOFUNCTION` cancellation.
+   - Local endpoints (`127.0.0.1`, `localhost`, `[::1]`, or Unix socket) work without an API key and omit the `Authorization` header.
+   - Added `AsyncAiReranker` with lazy worker thread, single-slot debounce (`ai_debounce_ms`, default `100`), monotonic generation counter, and prompt/cache inclusion of `context_text`.
+3. **Decoupled Tier 1 & engine integration (`src/predictor/predictor.{h,cpp}`, `src/engine/engine.{h,cpp}`, `src/engine/engine_config.cpp`, `config/linuxcomplete.conf`):**
+   - Removed synchronous AI calls from `Predictor::predict()` and `Predictor::predict_next_word()`.
+   - Added config/env support for `ai_debounce_ms`, `ai_unix_socket_path`, `context_buffer_max_chars`, and `LINUXCOMPLETE_AI_API_BASE`.
+   - Expanded `bypass_url_field` → `bypass_protected_field` (`Url | Password | Sensitive`).
+   - Resets rolling context on focus change, protected fields, `Enter`, cursor-jump keys, `Ctrl`/`Alt` chords, blocklisted programs, and `activate`/`deactivate`/`reset`; preserves rolling context across `.!?` while still calling `on_sentence_boundary()` for Tier 1 capitalization.
+   - Bumps generation on arrow-key navigation so stale async replies never reshuffle the visible popup.
+   - Checks `try_cached_rerank()` synchronously, otherwise submits async and refreshes via `Instance::eventDispatcher().scheduleWithContext(...)`.
+4. **Tests (`CMakeLists.txt`):**
+   - Added `tests/context_buffer_test.cpp` (`linuxcomplete_context_buffer`).
+   - Added `tests/async_ai_reranker_test.cpp` (`linuxcomplete_async_ai_reranker`, real loopback HTTP/1.1 keep-alive + `AF_UNIX` mock servers).
+   - Added `tests/engine_phase2_regression.cpp` (`linuxcomplete_engine_phase2_regression`).
 
 ## Build, Test, and Install Loop (Omarchy-Safe)
 
 ```bash
 cd ~/Documents/projects/smartcomplete
+cmake -B build -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 sudo cmake --install build
@@ -54,16 +69,13 @@ systemctl --user restart omarchy-fcitx5.service
 - **Omarchy Fcitx5 toggle key:** `~/.config/fcitx5/config` leaves `Ctrl+Space` unbound and uses a lone `Shift_L` tap (`AltTriggerKeys=Shift_L`) to toggle between `keyboard-us` and `linuxcomplete`.
 - **No Qt GUI configtool:** `fcitx5-configtool` opens a folder because the Qt package isn't installed — edit `~/.config/fcitx5/profile` directly.
 - **Keyboard layout note:** `linuxcomplete` does **not** alter XKB layouts (`Allow Overriding System XKB Settings=False` in `wayland.conf`). If typing outputs Spanish punctuation, check Hyprland's active layout with `hyprctl getoption input:kb_layout` and reset with `hyprctl switchxkblayout all 0`.
-
-## Known Remaining UX Item
-
-- Hardcoded Space contractions (`i am` → `I'm`, `you are` → `you're`, `we are` → `we're`, `they are` → `they're`, `it is` → `it's`, `dont` → `don't`) live in `detect_space_autocorrect()` in `src/engine/engine.cpp` (~lines 471–496). Still active; gate behind a config flag (e.g., `space_contractions_enabled`) or remove if the user asks.
+- **Hardcoded Space contractions** (`i am` → `I'm`, `it is` → `it's`, etc.) in `detect_space_autocorrect()` (`src/engine/engine.cpp`) remain active; gate behind a config flag if desired.
 
 ## Next Steps (Continue Here)
 
-1. Confirm the user installed `feat/ux-tweaks` (`sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`), test it live, and commit the branch once happy.
-2. Start **Phase 2** from [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md):
-   - Add a rolling ~150-char context buffer in `src/engine/engine.*` (reset on focus change, password fields, cursor jumps).
-   - Replace blocking `fork()/execvp(curl)` in `src/predictor/ai_reranker.*` with an async worker thread, debounce (~80–120 ms), persistent local HTTP/Unix-socket client, and generation counter so keystrokes never stall.
-3. Proceed to **Phase 3** (generative 1–3 word continuations with `SmolLM2-135M` or `Qwen2.5-0.5B` via `llama-server` / OpenVINO on Lunar Lake CPU/Arc/NPU) and **Phase 4** (bilingual EN/ES).
-4. Record benchmarks and lessons in a new dated file under `docs/diary/`.
+1. Install `feat/phase2-async-context` live (`sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`), verify normal typing + protected fields, merge to `main`, and push when ready.
+2. Start **Phase 3** from [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md):
+   - Set up a local `llama-server` (or OpenVINO/NPU backend) with `SmolLM2-135M` or `Qwen2.5-0.5B` Q4 and KV-cache reuse.
+   - Extend Tier 2 from rerank-only to generative 1–3 word continuations, merged with Tier 1 candidates via confidence weighting and deduplication.
+   - Benchmark p50/p95 latency, idle RAM, and idle CPU draw on Intel Core Ultra 7 258V (CPU vs Arc 140V vs Intel NPU) and log results in `docs/diary/`.
+3. Proceed to **Phase 4** (bilingual EN/ES data + seamless switching).

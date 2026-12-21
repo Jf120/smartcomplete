@@ -35,6 +35,9 @@ struct PredictorConfig {
     // UI-managed file path with {provider, model, api_base, api_key}.
     // Overrides all three above when present. Default: ~/.config/linuxcomplete/api_keys.json
     std::string ai_api_key_file = "";
+    int ai_debounce_ms = 100;
+    std::string ai_unix_socket_path = "";
+    std::size_t context_buffer_max_chars = 150;
     std::string dict_dir;
     std::string user_dict_path;
 
@@ -76,7 +79,10 @@ public:
     void save();
 
     const std::string& buffer() const { return buffer_; }
+    const std::string& previous_word() const { return previous_word_; }
     const std::string& last_word() const { return last_word_; }
+    bool sentence_start() const { return sentence_start_; }
+    const PredictorConfig& config() const { return config_; }
 
     void push_char(const std::string& ch);
     void pop_char();
