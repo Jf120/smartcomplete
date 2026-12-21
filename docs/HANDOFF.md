@@ -11,7 +11,9 @@ Documentation:
 - [`docs/HOW_IT_WORKS.md`](HOW_IT_WORKS.md) — Educational deep-dive & glossary explaining every technology in the stack
 - [`docs/DECISIONS.md`](DECISIONS.md) — Architecture Decision Records (ADR-001 through ADR-011)
 
-Full architecture and roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
+Full architecture and roadmap:
+- [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md)
+- [`docs/plans/02-phase5b-5c-npu-base-model-and-lora.md`](plans/02-phase5b-5c-npu-base-model-and-lora.md) *(next phases: base NPU model, confidence gating, language filter, optional LoRA)*
 Engineering diary:
 - [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md)
 - [`docs/diary/2026-12-21-phase2-rolling-context-and-async-client.md`](diary/2026-12-21-phase2-rolling-context-and-async-client.md)
@@ -36,7 +38,7 @@ Engineering diary:
 - `~/.config/omarchy/keyboard-layouts`: `XKBLAYOUT=us` / `XKBVARIANT=` (`latam` permanently removed).
 - `~/.config/fcitx5/config`: `ActiveByDefault=True`, empty `[Hotkey/AltTriggerKeys]` (no accidental `Shift_L` toggle).
 - `~/.XCompose`: `<Multi_key> <space> <n> : "Your Full Name"`.
-- `~/.config/linuxcomplete/linuxcomplete.conf`: `disabled_programs_extend` includes `ghostty`, `antigravity`, `antigravity-ide`, `nvim`, `vim`.
+- `~/.config/linuxcomplete/linuxcomplete.conf`: `disabled_programs_extend` includes `ghostty`, `nvim`, `vim` (Antigravity enabled); `auto_correct_enabled: true`.
 
 ### Bug Fixes + Phase 3 + Phase 4 (`feat/phase3-4-npu-bilingual`)
 1. **3 live bugs fixed:**
@@ -101,4 +103,4 @@ To enable/reinstall the battery-friendly Intel NPU local model (`llmware/llama-3
 1. Install Phase 5A and restart Fcitx5:
    `cd ~/Documents/projects/smartcomplete && sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`
 2. Test live in Firefox/Omamail (`teh `, `mispelling `, `tambien `, `manana `, `porqeu `, plus immediate `Backspace` to undo).
-3. Phase 5B (optional next): swap NPU to a **base** causal model + token-probability confidence gating + language filter to eliminate instruct-model hallucinations.
+3. Phase 5B (next): pick up [`docs/plans/02-phase5b-5c-npu-base-model-and-lora.md`](plans/02-phase5b-5c-npu-base-model-and-lora.md) — swap NPU to a **base** causal model + token-probability confidence gating + language filter to eliminate instruct-model hallucinations.
