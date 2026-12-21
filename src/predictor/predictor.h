@@ -58,6 +58,7 @@ struct PredictorConfig {
         "mate-terminal", "deepin-terminal", "terminator",
         "tilix", "hyper", "terminology", "blackbox",
         "ptyxis", "cool-retro-term", "termite",
+        "omacast", "walker", "fuzzel", "rofi", "wofi", "tofi", "vicinae",
         "zsh", "bash", "fish", "tmux", "screen"
     };
 };

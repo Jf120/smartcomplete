@@ -28,6 +28,9 @@ void test_default_blocklist_has_common_terminals() {
     EXPECT(p.is_program_disabled("com.mitchellh.ghostty"));
     EXPECT(p.is_program_disabled("org.omarchy.terminal"));
     EXPECT(p.is_program_disabled("org.omarchy.agent"));
+    EXPECT(p.is_program_disabled("omacast"));
+    EXPECT(p.is_program_disabled("omacast-search"));
+    EXPECT(p.is_program_disabled("walker"));
     EXPECT(p.is_program_disabled("gnome-terminal"));
     EXPECT(p.is_program_disabled("konsole"));
     EXPECT(p.is_program_disabled("xterm"));
