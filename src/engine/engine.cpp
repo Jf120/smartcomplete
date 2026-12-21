@@ -346,32 +346,6 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         return; // Let Fcitx5 forward the raw key unchanged.
     }
 
-    // Helper: get the best candidate index (selected or first).
-    auto best_idx = [this]() -> int {
-        if (current_candidates_.empty()) return -1;
-        if (selected_index_ >= 0 && selected_index_ < static_cast<int>(current_candidates_.size()))
-            return selected_index_;
-        return 0;
-    };
-
-    // Helper: commit candidate + punctuation in one step.
-    auto commit_with_punct = [&](const std::string& punct, bool sentence_end) -> bool {
-        int idx = best_idx();
-        if (idx < 0) return false;
-        commit_candidate(ic, current_candidates_[idx].word);
-        ic->commitString(punct);
-        if (!sensitive) {
-            context_buffer_.append(punct);
-            bump_generation();
-        }
-        // Keep rolling context across sentences so Tier 2 retains recent history.
-        if (sentence_end) predictor_->on_sentence_boundary();
-        current_candidates_.clear();
-        clear_state(ic);
-        event.filterAndAccept();
-        return true;
-    };
-
     // Helper: flush buffer as raw text + commit punctuation.
     auto flush_buffer_with_punct = [&](const std::string& punct, bool sentence_end) {
         if (!predictor_->buffer().empty()) {
@@ -502,7 +476,6 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
 
     // ── Apostrophe ──
     if (key.check(FcitxKey_apostrophe)) {
-        if (commit_with_punct("'", false)) return;
         predictor_->push_char("'");
         update_candidates(ic);
         event.filterAndAccept();
@@ -512,7 +485,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     // ── Sentence-ending punctuation (.!?) ──
     if (key.check(FcitxKey_period) || key.check(FcitxKey_exclam) || key.check(FcitxKey_question)) {
         std::string p = key.check(FcitxKey_exclam) ? "!" : (key.check(FcitxKey_question) ? "?" : ".");
-        if (!commit_with_punct(p, true)) flush_buffer_with_punct(p, true);
+        flush_buffer_with_punct(p, true);
         return;
     }
 
@@ -524,14 +497,14 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             event.filterAndAccept();
             return;
         }
-        if (!commit_with_punct(":", false)) flush_buffer_with_punct(":", false);
+        flush_buffer_with_punct(":", false);
         return;
     }
 
     // ── Comma / semicolon ──
     if (key.check(FcitxKey_comma) || key.check(FcitxKey_semicolon)) {
         std::string p = key.check(FcitxKey_semicolon) ? ";" : ",";
-        if (!commit_with_punct(p, false)) flush_buffer_with_punct(p, false);
+        flush_buffer_with_punct(p, false);
         return;
     }
 

@@ -301,7 +301,7 @@ void committed_text_replaces_preedit() {
         }
         if (mode == 4) {
             EXPECT(send(engine, client, fcitx::Key(FcitxKey_period)));
-            EXPECT(!client.committed.empty() && client.committed.back() == '.');
+            EXPECT(client.committed == "he.");
         }
         EXPECT(!client.committed.empty());
         EXPECT(client.displayed_preedit.empty());
@@ -337,11 +337,70 @@ void contraction_preedit() {
     EXPECT(client.committed == "i don't");
 }
 
+void punctuation_never_accepts_candidate() {
+    struct PunctCase {
+        fcitx::KeySym sym;
+        const char* text;
+    };
+    const std::vector<PunctCase> cases = {
+        {FcitxKey_period, "."},
+        {FcitxKey_comma, ","},
+        {FcitxKey_exclam, "!"},
+        {FcitxKey_question, "?"},
+        {FcitxKey_semicolon, ";"},
+    };
+    for (const auto& c : cases) {
+        // Mid-word with candidates visible: commit literal buffer + punctuation.
+        {
+            fcitx::InputContextManager manager;
+            Client client(manager);
+            client.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+            linuxcomplete::LinuxCompleteEngine engine(nullptr);
+            EXPECT(send(engine, client, fcitx::Key(FcitxKey_h)));
+            EXPECT(send(engine, client, fcitx::Key(FcitxKey_e)));
+            EXPECT(client.inputPanel().candidateList() != nullptr);
+            EXPECT(send(engine, client, fcitx::Key(c.sym)));
+            EXPECT(client.committed == std::string("he") + c.text);
+            EXPECT(client.displayed_preedit.empty());
+            EXPECT(client.inputPanel().candidateList() == nullptr);
+        }
+        // After space with next-word candidates visible: append only punctuation.
+        {
+            fcitx::InputContextManager manager;
+            Client client(manager);
+            client.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+            linuxcomplete::LinuxCompleteEngine engine(nullptr);
+            for (char ch : std::string("hello"))
+                EXPECT(send(engine, client, fcitx::Key(static_cast<fcitx::KeySym>(ch))));
+            EXPECT(send(engine, client, fcitx::Key(FcitxKey_space)));
+            EXPECT(client.inputPanel().candidateList() != nullptr);
+            EXPECT(send(engine, client, fcitx::Key(c.sym)));
+            EXPECT(client.committed == std::string("hello ") + c.text);
+            EXPECT(client.displayed_preedit.empty());
+            EXPECT(client.inputPanel().candidateList() == nullptr);
+        }
+    }
+    // Apostrophe mid-word must extend buffer rather than accept candidate.
+    {
+        fcitx::InputContextManager manager;
+        Client client(manager);
+        client.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+        linuxcomplete::LinuxCompleteEngine engine(nullptr);
+        EXPECT(send(engine, client, fcitx::Key(FcitxKey_h)));
+        EXPECT(send(engine, client, fcitx::Key(FcitxKey_e)));
+        EXPECT(client.inputPanel().candidateList() != nullptr);
+        EXPECT(send(engine, client, fcitx::Key(FcitxKey_apostrophe)));
+        EXPECT(client.committed.empty());
+        EXPECT(client.displayed_preedit == "he'");
+    }
+}
+
 } // namespace
 
 int main() {
     IsolatedHome home;
     contraction_preedit();
+    punctuation_never_accepts_candidate();
     committed_text_replaces_preedit();
     url_fields();
     compact_list();

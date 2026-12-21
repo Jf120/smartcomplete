@@ -46,6 +46,7 @@ This document records every major technical and product decision made in this fo
   3. Remove only broken typo rules vs disabling the typo map entirely.
 - **Decision:**
   - `Tab` accepts suggestions; `Enter` flushes the buffer and passes through to the app.
+  - Punctuation keys (`.`, `!`, `?`, `,`, `;`, `:`, `'`) flush literal input + punctuation rather than accepting candidates, keeping `Tab` (and explicit click) as the only accept path.
   - Removed 11 false-positive typo rules while keeping genuine common typos (`dont` → `don't`, etc.).
   - Tuned personal learning weights so repeated user selections rise quickly in ranking.
 - **Why / Trade-offs:** Muscle memory across chat apps, forms, and editors expects `Enter` to send or add a newline — accidentally inserting a wrong word is far more frustrating than pressing `Tab`. Keeping curated typo fixes retains value without fighting intentional text.
