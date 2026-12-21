@@ -57,6 +57,10 @@ void test_prefix_match_for_custom_class_variants() {
     // But substrings in the middle should NOT match:
     EXPECT(!p.is_program_disabled("my-kitty-app"));
     EXPECT(!p.is_program_disabled("super-alacritty"));
+    // Short entries (< 4 chars) match exactly only, so "st" does not block "steam"/"studio".
+    EXPECT(p.is_program_disabled("st"));
+    EXPECT(!p.is_program_disabled("steam"));
+    EXPECT(!p.is_program_disabled("studio"));
 }
 
 void test_custom_blocklist_replaces_default() {

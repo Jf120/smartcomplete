@@ -158,6 +158,16 @@ bool Predictor::init() {
         success |= dictionary_.load(en_dict, en_freq, Language::English);
     }
 
+    const bool load_spanish =
+        std::find(config_.languages.begin(), config_.languages.end(), "es") != config_.languages.end();
+    if (load_spanish) {
+        const std::string es_dict = config_.dict_dir + "/es_ES.txt";
+        const std::string es_freq = config_.dict_dir + "/../frequency/es_freq.txt";
+        if (std::filesystem::exists(es_dict)) {
+            success |= dictionary_.load(es_dict, es_freq, Language::Spanish);
+        }
+    }
+
     // Load user dictionary
     if (!config_.user_dict_path.empty()) {
         dictionary_.load_user_dict(config_.user_dict_path);
@@ -175,6 +185,12 @@ bool Predictor::init() {
     if (std::filesystem::exists(en_bigrams)) {
         system_ngram_.load(en_bigrams);
     }
+    if (load_spanish) {
+        const std::string es_bigrams = ngram_dir + "/es_bigrams.txt";
+        if (std::filesystem::exists(es_bigrams)) {
+            system_ngram_.load(es_bigrams);
+        }
+    }
 
     // Load user learned bigrams
     std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
@@ -189,6 +205,12 @@ bool Predictor::init() {
     std::string en_phrases = ngram_dir + "/en_phrases.txt";
     if (std::filesystem::exists(en_phrases)) {
         phrase_model_.load(en_phrases);
+    }
+    if (load_spanish) {
+        const std::string es_phrases = ngram_dir + "/es_phrases.txt";
+        if (std::filesystem::exists(es_phrases)) {
+            phrase_model_.load(es_phrases);
+        }
     }
 
     // Load emoji data
@@ -608,14 +630,14 @@ bool Predictor::should_predict() const {
 
 bool Predictor::is_program_disabled(const std::string& program) const {
     if (program.empty()) return false;
-    // Case-insensitive match: exact match, or pattern is a prefix of program name.
-    // Prefix match catches custom window class variants like "kittyfloat", "kittyterm", etc.
+    // Case-insensitive match: exact match for all entries, and prefix match
+    // only for patterns >= 4 chars so short names like "st" don't block "steam"/"studio".
     const std::string prog_lower = text_utils::to_lower_ascii(program);
     for (const auto& p : config_.disabled_programs) {
         const std::string pat = text_utils::to_lower_ascii(p);
         if (pat.empty()) continue;
         if (pat == prog_lower) return true;
-        if (prog_lower.rfind(pat, 0) == 0) return true; // starts with pattern
+        if (pat.size() >= 4 && prog_lower.rfind(pat, 0) == 0) return true;
     }
     return false;
 }

@@ -41,6 +41,9 @@ struct AiRerankerConfig {
     int debounce_ms = 100;
     // Optional Unix domain socket path for a local inference daemon (e.g. llama-server).
     std::string unix_socket_path = "";
+    // Tier 2 mode: "rerank" (reorder Tier 1) or "generate" (1-3 word continuations via /v1/completions).
+    std::string mode = "rerank";
+    int max_generated_words = 3;
 };
 
 struct AiRerankRequest {
@@ -83,6 +86,12 @@ public:
     static std::vector<std::string> parse_ranked_words(const std::string& response_text);
     static std::vector<Candidate> apply_ranking(const std::vector<Candidate>& candidates,
                                                 const std::vector<std::string>& ranked_words);
+    static std::vector<std::string> parse_generated_continuations(const std::string& raw_completion,
+                                                                  const AiRerankRequest& request,
+                                                                  int max_words = 3);
+    static std::vector<Candidate> merge_generated_candidates(const std::vector<Candidate>& tier1,
+                                                             const std::vector<std::string>& generated);
+    static std::string extract_completion_text(const std::string& response_body);
     static std::string build_cache_key(const std::vector<Candidate>& candidates,
                                        const AiRerankRequest& request,
                                        const std::string& model);
@@ -96,11 +105,17 @@ private:
     static std::string extract_chat_content(const std::string& response_body);
     bool contains_context_sensitive_candidates(const std::vector<Candidate>& candidates) const;
     void log_debug(const std::string& message) const;
+    std::string build_effective_cache_key(const std::vector<Candidate>& candidates,
+                                          const AiRerankRequest& request) const;
     std::string request_ranking(const std::vector<Candidate>& candidates,
                                 const AiRerankRequest& request,
                                 const CancelCheck& is_cancelled,
                                 void* persistent_curl_handle,
                                 const TransportFn& transport_override) const;
+    std::string request_generation(const AiRerankRequest& request,
+                                   const CancelCheck& is_cancelled,
+                                   void* persistent_curl_handle,
+                                   const TransportFn& transport_override) const;
 };
 
 class AsyncAiReranker {

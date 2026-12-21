@@ -9,6 +9,7 @@ namespace linuxcomplete {
 
 enum class Language {
     English,
+    Spanish,
     Unknown
 };
 

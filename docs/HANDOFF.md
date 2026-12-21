@@ -3,13 +3,14 @@
 ## Project Goal
 
 Evolve this fork of `ekremx25/smartcomplete` into a **Hex Keyboard–style**, system-wide predictive autocomplete engine for Arch Linux / Omarchy (Wayland + Hyprland + Fcitx5):
-- **Tier 1 (instant, < 5 ms):** Existing C++ trie, typo map, bigrams, phrases, grammar rules, and fast personal learning.
-- **Tier 2 (async, non-blocking, debounced ~80–120 ms):** Rolling ~150-char context buffer calling a persistent local small transformer (`SmolLM2-135M` or `Qwen2.5-0.5B` Q4 via `llama-server` with KV-cache reuse, or OpenVINO on Intel NPU) for next-word / 1–3 word continuations and bilingual **EN/ES** support.
+- **Tier 1 (instant, < 5 ms):** Bilingual EN/ES C++ trie (accent-insensitive matching on a US keyboard), typo map, bigrams, phrases, grammar rules, and fast personal learning.
+- **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`OpenVINO/Qwen2-0.5B-Instruct-int4-ov`, ~380 MB INT4) on `127.0.0.1:11439` for 1–3 word continuations (and reusable by other local agents/tools via OpenAI-compatible HTTP).
 
-Full architecture and 4-phase roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
+Full architecture and roadmap: [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md).
 Engineering diary:
 - [`docs/diary/2026-12-20-fork-and-baseline.md`](diary/2026-12-20-fork-and-baseline.md)
 - [`docs/diary/2026-12-21-phase2-rolling-context-and-async-client.md`](diary/2026-12-21-phase2-rolling-context-and-async-client.md)
+- [`docs/diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md`](diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md)
 
 ## Repo State
 
@@ -18,38 +19,35 @@ Engineering diary:
   - `origin` → `https://github.com/Jf120/smartcomplete.git`
   - `upstream` → `https://github.com/ekremx25/smartcomplete.git`
 - **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
-- **Current branch:** `feat/phase2-async-context` (Phase 2 complete and committed locally; not pushed yet).
-- **Verified status:** `ctest --test-dir build --output-on-failure` → **16/16 passed (100%) in 7.00 sec**.
+- **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
+- **Current branch:** `feat/phase3-4-npu-bilingual` (bug fixes + Phase 3 generative Tier 2 + Intel NPU server scripts + Phase 4 bilingual EN/ES Tier 1; not pushed yet).
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **18/18 passed (100%) in 7.96 sec**.
 
 ## What Is Done
 
-### Phase 1 & UX Tweaks (merged into `main` at `310e980`)
-- Installed build dependency `nlohmann-json`, enabled `linuxcomplete` in `~/.config/fcitx5/profile`, and configured `~/.config/linuxcomplete/linuxcomplete.conf` with `disabled_programs_extend`: `["ghostty", "antigravity", "antigravity-ide", "nvim", "vim"]`.
-- `Tab`-only accept (`Enter` commits raw buffer and passes `Return` through as a newline).
-- Removed 11 false-positive / shorthand entries from `data/rules/en_typo_map.txt`.
-- Increased personal word/bigram learning weights (`ngram.cpp` `+2` → `+10`, `learn_word` `5` → `25`, `record_user_word` `1` → `5`, completion boost `1` → `3`).
+### Live System Configuration
+- `~/.config/omarchy/keyboard-layouts`: `XKBLAYOUT=us` / `XKBVARIANT=` (`latam` permanently removed).
+- `~/.config/fcitx5/config`: `ActiveByDefault=True`, empty `[Hotkey/AltTriggerKeys]` (no accidental `Shift_L` toggle).
+- `~/.XCompose`: `<Multi_key> <space> <n> : "Jorge Flores Hammond"`.
+- `~/.config/linuxcomplete/linuxcomplete.conf`: `disabled_programs_extend` includes `ghostty`, `antigravity`, `antigravity-ide`, `nvim`, `vim`.
 
-### Phase 2 — Rolling Context & Async Non-Blocking Client (`feat/phase2-async-context`)
-1. **UTF-8 rolling context buffer (`src/predictor/context_buffer.{h,cpp}`):**
-   - Tracks up to `context_buffer_max_chars` (default `150`) UTF-8 codepoints.
-   - Trims on valid codepoint boundaries (safe for Spanish accents `áéíóúñ¿¡`) and drops partial leading words when whitespace exists in the first half of the retained window.
-   - Supports `pop_char()`, `replace_suffix()` (for space contraction merges like `i am` → `I'm `), `with_prefix()`, and `clear()`.
-2. **Persistent `libcurl` HTTP/1.1 keep-alive & Unix socket client (`src/predictor/ai_reranker.{h,cpp}`):**
-   - Removed all `fork()/execvp(curl)` subprocess code and temp files.
-   - Added `CURLOPT_TCP_KEEPALIVE`, `CURLOPT_UNIX_SOCKET_PATH`, `CURLOPT_NOPROXY` (`127.0.0.1,localhost,::1,[::1]` or `*` for Unix sockets), and `CURLOPT_XFERINFOFUNCTION` cancellation.
-   - Local endpoints (`127.0.0.1`, `localhost`, `[::1]`, or Unix socket) work without an API key and omit the `Authorization` header.
-   - Added `AsyncAiReranker` with lazy worker thread, single-slot debounce (`ai_debounce_ms`, default `100`), monotonic generation counter, and prompt/cache inclusion of `context_text`.
-3. **Decoupled Tier 1 & engine integration (`src/predictor/predictor.{h,cpp}`, `src/engine/engine.{h,cpp}`, `src/engine/engine_config.cpp`, `config/linuxcomplete.conf`):**
-   - Removed synchronous AI calls from `Predictor::predict()` and `Predictor::predict_next_word()`.
-   - Added config/env support for `ai_debounce_ms`, `ai_unix_socket_path`, `context_buffer_max_chars`, and `LINUXCOMPLETE_AI_API_BASE`.
-   - Expanded `bypass_url_field` → `bypass_protected_field` (`Url | Password | Sensitive`).
-   - Resets rolling context on focus change, protected fields, `Enter`, cursor-jump keys, `Ctrl`/`Alt` chords, blocklisted programs, and `activate`/`deactivate`/`reset`; preserves rolling context across `.!?` while still calling `on_sentence_boundary()` for Tier 1 capitalization.
-   - Bumps generation on arrow-key navigation so stale async replies never reshuffle the visible popup.
-   - Checks `try_cached_rerank()` synchronously, otherwise submits async and refreshes via `Instance::eventDispatcher().scheduleWithContext(...)`.
-4. **Tests (`CMakeLists.txt`):**
-   - Added `tests/context_buffer_test.cpp` (`linuxcomplete_context_buffer`).
-   - Added `tests/async_ai_reranker_test.cpp` (`linuxcomplete_async_ai_reranker`, real loopback HTTP/1.1 keep-alive + `AF_UNIX` mock servers).
-   - Added `tests/engine_phase2_regression.cpp` (`linuxcomplete_engine_phase2_regression`).
+### Bug Fixes + Phase 3 + Phase 4 (`feat/phase3-4-npu-bilingual`)
+1. **3 live bugs fixed:**
+   - `CapabilityFlag::Sensitive` now keeps Tier 1 offline predictions visible (only `Url | Password` fully bypass), while never learning words, retaining context, or calling Tier 2 AI.
+   - `Super` shortcuts now flush & pass through alongside `Ctrl`/`Alt`.
+   - Blocklist prefix matching now requires pattern length `>= 4` (so `"st"` doesn't block `"steam"`/`"studio"`).
+   - Added `LINUXCOMPLETE_DEBUG=1` once-per-IC bypass logging.
+2. **Phase 3 — Generative Tier 2 + Intel NPU OpenVINO server:**
+   - `AiReranker` / `AsyncAiReranker` support `ai_mode: "generate"` and `ai_max_words: 3` via `/v1/completions` (progressive 1–3 word continuations, cached & deduplicated ahead of Tier 1, even with 0 Tier 1 hits).
+   - Added `scripts/npu_autocomplete_server.py` (OpenAI-compatible `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` on `127.0.0.1:11439`, NPU-first with CPU fallback, `--idle-unload-seconds`, 0% idle polling, `--mock` mode), `scripts/smartcomplete-npu.service`, and `scripts/setup-npu-backend.sh`.
+   - Why not `omarchy-local-ai`? Its catalog only ships large Vulkan GPU recipes (e.g. `inkling-2-mini-llamacpp`, ~20 GiB load on Arc 140V) with no tiny NPU autocomplete model. Exposing standard OpenAI HTTP on `127.0.0.1:11439` keeps battery use minimal while letting other local scripts/agents reuse it.
+3. **Phase 4 — Bilingual EN/ES Tier 1:**
+   - Accent-insensitive UTF-8 folding (`á/é/í/ó/ú/ü/ñ`) in `text_utils.cpp` and `Trie::search()`, plus `std::max` frequency retention in `Trie::insert()`.
+   - Curated Spanish assets: `data/dict/es_ES.txt` (576 words), `data/frequency/es_freq.txt`, `data/ngram/es_bigrams.txt` (200 entries), `data/ngram/es_phrases.txt` (59 entries).
+   - Config `"languages": ["en", "es"]` loads Spanish automatically alongside English without switching keyboard layouts.
+4. **Tests:**
+   - Updated `tests/blocklist_test.cpp` and `tests/engine_phase2_regression.cpp`.
+   - Added `tests/phase3_phase4_regression.cpp` and `tests/npu_server_mock_test.py`.
 
 ## Build, Test, and Install Loop (Omarchy-Safe)
 
@@ -62,21 +60,19 @@ sudo cmake --install build
 systemctl --user restart omarchy-fcitx5.service
 ```
 
+To enable the battery-friendly Intel NPU local model (downloads ~380 MB INT4 `OpenVINO/Qwen2-0.5B-Instruct-int4-ov` and benchmarks real p50/p95 latency):
+```bash
+~/Documents/projects/smartcomplete/scripts/setup-npu-backend.sh
+```
+
 ### Gotchas / Do Not Forget
 - **Do NOT run `./install.sh`:** it mutates Hyprland autostart/env config that Omarchy already manages for Fcitx5.
-- **Do NOT rely on `PKGBUILD` as-is:** it still points to the legacy `https://github.com/ekremx25/linuxcomplete.git` URL.
-- **Stop `omarchy-fcitx5.service` before editing `~/.config/fcitx5/profile`**, otherwise Fcitx5 may overwrite the file on shutdown.
-- **Omarchy Fcitx5 toggle key:** `~/.config/fcitx5/config` leaves `Ctrl+Space` unbound and uses a lone `Shift_L` tap (`AltTriggerKeys=Shift_L`) to toggle between `keyboard-us` and `linuxcomplete`.
-- **No Qt GUI configtool:** `fcitx5-configtool` opens a folder because the Qt package isn't installed — edit `~/.config/fcitx5/profile` directly.
-- **Keyboard layout note:** Removed `latam` from `~/.config/omarchy/keyboard-layouts` (`XKBLAYOUT=us`, `XKBVARIANT=`, keeping `omarchy:shift_caps_compose`). `Shift+CapsLock` (`Multi_key`) and dead-key XCompose sequences are now forwarded natively via `Instance::processComposeString()` in `src/engine/engine.cpp`.
-- **ActiveByDefault:** Set `ActiveByDefault=True` in `~/.config/fcitx5/config` so SmartComplete stays active across restarts without needing `Super + I`.
-- **Hardcoded Space contractions** (`i am` → `I'm`, `it is` → `it's`, etc.) in `detect_space_autocorrect()` (`src/engine/engine.cpp`) remain active; gate behind a config flag if desired.
+- **Test popup outside blocklisted apps:** `antigravity`, `ghostty`, `nvim`, and `vim` are intentionally blocklisted in `~/.config/linuxcomplete/linuxcomplete.conf` — test predictions in Firefox, Omamail, or a plain text field.
+- **Stop `omarchy-fcitx5.service` before editing `~/.config/fcitx5/profile` or `~/.config/fcitx5/config`**, or use `/usr/share/omarchy/bin/omarchy-restart-xcompose`.
+- **Debug bypasses live:** launch Fcitx5 with `LINUXCOMPLETE_DEBUG=1` to see which `ic->program()` or capability flag triggered bypass.
 
 ## Next Steps (Continue Here)
 
-1. Install `feat/phase2-async-context` live (`sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`), verify normal typing + protected fields, merge to `main`, and push when ready.
-2. Start **Phase 3** from [`docs/plans/01-hex-style-local-llm-autocomplete.md`](plans/01-hex-style-local-llm-autocomplete.md):
-   - Set up a local `llama-server` (or OpenVINO/NPU backend) with `SmolLM2-135M` or `Qwen2.5-0.5B` Q4 and KV-cache reuse.
-   - Extend Tier 2 from rerank-only to generative 1–3 word continuations, merged with Tier 1 candidates via confidence weighting and deduplication.
-   - Benchmark p50/p95 latency, idle RAM, and idle CPU draw on Intel Core Ultra 7 258V (CPU vs Arc 140V vs Intel NPU) and log results in `docs/diary/`.
-3. Proceed to **Phase 4** (bilingual EN/ES data + seamless switching).
+1. Run `sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service` and test live in Firefox/Omamail (EN + ES accent-insensitive completion + `Shift+CapsLock` accents + `<Multi_key> <space> <n>`).
+2. Run `./scripts/setup-npu-backend.sh` to install OpenVINO GenAI + Intel NPU driver, benchmark real Lunar Lake NPU p50/p95 latency & idle RAM/power, and record measurements in `docs/diary/`.
+3. Enable generative mode in `~/.config/linuxcomplete/linuxcomplete.conf` (`ai_rerank_enabled: true`, `ai_mode: "generate"`, `ai_api_base: "http://127.0.0.1:11439/v1"`), test live, merge branches to `main`, and push when ready.

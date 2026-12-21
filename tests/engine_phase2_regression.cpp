@@ -291,12 +291,20 @@ void test_context_resets() {
     EXPECT(engine.context_text().empty());
     client_b.setCapabilityFlags(fcitx::CapabilityFlag::NoFlag);
 
-    // Sensitive field
+    // Sensitive field: still shows Tier 1 suggestions, but never retains context.
     seed(client_b);
     client_b.setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
-    send(engine, client_b, fcitx::Key(FcitxKey_s));
+    type_word(engine, client_b, "he");
     EXPECT(engine.context_text().empty());
+    EXPECT(client_b.inputPanel().candidateList() != nullptr);
+    send(engine, client_b, fcitx::Key(FcitxKey_Escape));
     client_b.setCapabilityFlags(fcitx::CapabilityFlag::NoFlag);
+
+    // Super+A: flushes buffer, resets context, and passes through without inserting 'a'.
+    seed(client_b);
+    send(engine, client_b, fcitx::Key(FcitxKey_a, fcitx::KeyState::Super));
+    EXPECT(engine.context_text().empty());
+    EXPECT(client_b.inputPanel().clientPreedit().toString().empty());
 
     // URL field
     seed(client_b);

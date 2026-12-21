@@ -64,31 +64,70 @@ void Trie::insert(const std::string& word, int frequency) {
 
     if (!node->is_word) {
         word_count_++;
+        node->frequency = frequency;
+    } else {
+        // Keep the highest frequency when loading overlapping bilingual lists.
+        node->frequency = std::max(node->frequency, frequency);
     }
     node->is_word = true;
-    node->frequency = frequency;
     node->word = word;
 }
 
 std::vector<Candidate> Trie::search(const std::string& prefix, int max_results) const {
     auto codepoints = to_utf32(prefix);
-    const TrieNode* node = root_.get();
 
-    // Navigate to the prefix node
+    auto matching_branches = [](char32_t cp) -> std::vector<char32_t> {
+        switch (cp) {
+            case U'a': return {U'a', U'\u00E1'};       // a, á
+            case U'e': return {U'e', U'\u00E9'};       // e, é
+            case U'i': return {U'i', U'\u00ED'};       // i, í
+            case U'o': return {U'o', U'\u00F3'};       // o, ó
+            case U'u': return {U'u', U'\u00FA', U'\u00FC'}; // u, ú, ü
+            case U'n': return {U'n', U'\u00F1'};       // n, ñ
+            default:   return {cp};
+        }
+    };
+
+    std::vector<const TrieNode*> frontier = {root_.get()};
     for (char32_t cp : codepoints) {
         if (cp >= U'A' && cp <= U'Z') cp += 32;
-
-
-        auto it = node->children.find(cp);
-        if (it == node->children.end()) {
-            return {};  // Prefix not found
+        const auto branches = matching_branches(cp);
+        std::vector<const TrieNode*> next_frontier;
+        for (const TrieNode* node : frontier) {
+            for (char32_t b : branches) {
+                auto it = node->children.find(b);
+                if (it != node->children.end()) {
+                    next_frontier.push_back(it->second.get());
+                }
+            }
         }
-        node = it->second.get();
+        if (next_frontier.empty()) {
+            return {};
+        }
+        frontier = std::move(next_frontier);
     }
 
-    // Collect all words under this prefix
+    // Collect words across all matching accent-folded prefix nodes.
+    std::vector<Candidate> raw;
+    for (const TrieNode* node : frontier) {
+        collect_words(node, raw);
+    }
+
+    // Deduplicate identical display words, keeping the highest score.
+    std::unordered_map<std::string, Candidate> best;
+    best.reserve(raw.size());
+    for (auto& c : raw) {
+        auto it = best.find(c.word);
+        if (it == best.end() || c.score > it->second.score) {
+            best[c.word] = std::move(c);
+        }
+    }
+
     std::vector<Candidate> results;
-    collect_words(node, results);
+    results.reserve(best.size());
+    for (auto& [_, c] : best) {
+        results.push_back(std::move(c));
+    }
 
     // Sort by score (frequency + user_frequency)
     std::sort(results.begin(), results.end());

@@ -93,6 +93,9 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     bool has_active_ic_ = false;
     fcitx::ICUUID active_ic_uuid_{};
+    bool debug_logging_ = false;
+    fcitx::ICUUID last_logged_bypass_uuid_{};
+    std::string last_logged_bypass_reason_;
     MainLoopDispatcher main_loop_dispatcher_;
     ComposeHooks compose_hooks_;
     int selected_index_ = -1;
@@ -112,8 +115,11 @@ private:
                                bool next_word_mode);
     void show_candidate_list(fcitx::InputContext* ic, const fcitx::Text& preedit);
     void clear_state(fcitx::InputContext* ic);
+    bool is_bypass_field(fcitx::InputContext* ic) const;
+    bool is_sensitive_field(fcitx::InputContext* ic) const;
     bool is_protected_field(fcitx::InputContext* ic) const;
     bool bypass_protected_field(fcitx::InputContext* ic);
+    void debug_log_once(fcitx::InputContext* ic, const std::string& reason);
     bool is_composing_ic(fcitx::InputContext* ic) const;
     std::optional<std::string> process_compose_ic(fcitx::InputContext* ic, fcitx::KeySym sym);
     void reset_compose_ic(fcitx::InputContext* ic);

@@ -234,3 +234,15 @@ add_executable(linuxcomplete_engine_phase2_test
 target_link_libraries(linuxcomplete_engine_phase2_test PRIVATE Fcitx5::Core linuxcomplete_predictor)
 add_test(NAME linuxcomplete_engine_phase2_regression COMMAND linuxcomplete_engine_phase2_test)
 set_tests_properties(linuxcomplete_engine_phase2_regression PROPERTIES TIMEOUT 60)
+
+add_executable(linuxcomplete_phase3_phase4_test tests/phase3_phase4_regression.cpp)
+target_link_libraries(linuxcomplete_phase3_phase4_test PRIVATE linuxcomplete_predictor)
+target_compile_definitions(linuxcomplete_phase3_phase4_test PRIVATE
+    PHASE34_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+add_test(NAME linuxcomplete_phase3_phase4_regression COMMAND linuxcomplete_phase3_phase4_test)
+set_tests_properties(linuxcomplete_phase3_phase4_regression PROPERTIES TIMEOUT 60)
+
+add_test(NAME linuxcomplete_npu_server_mock
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_server_mock_test.py
+)

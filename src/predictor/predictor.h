@@ -37,7 +37,10 @@ struct PredictorConfig {
     std::string ai_api_key_file = "";
     int ai_debounce_ms = 100;
     std::string ai_unix_socket_path = "";
+    std::string ai_mode = "rerank"; // "rerank" or "generate"
+    int ai_max_words = 3;
     std::size_t context_buffer_max_chars = 150;
+    std::vector<std::string> languages = {"en", "es"};
     std::string dict_dir;
     std::string user_dict_path;
 

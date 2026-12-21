@@ -1,8 +1,10 @@
 #include "predictor/ai_reranker.h"
+#include "predictor/text_utils.h"
 
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -218,16 +220,18 @@ ResolvedCredentials resolve_credentials(const AiRerankerConfig& config) {
     return out;
 }
 
-std::string compose_endpoint(const std::string& api_base, const std::string& unix_socket_path) {
+std::string compose_endpoint(const std::string& api_base,
+                             const std::string& unix_socket_path,
+                             const char* route = "/chat/completions") {
     if (!unix_socket_path.empty() &&
         (api_base.empty() || api_base == "https://api.openai.com/v1")) {
-        return "http://localhost/v1/chat/completions";
+        return std::string("http://localhost/v1") + route;
     }
     std::string base = api_base;
     while (!base.empty() && base.back() == '/') {
         base.pop_back();
     }
-    return base + "/chat/completions";
+    return base + route;
 }
 
 bool starts_with(const std::string& text, const char* prefix) {
@@ -260,21 +264,41 @@ bool AiReranker::is_enabled() const {
     return !creds.api_key.empty() || is_local_endpoint(creds.api_base, config_.unix_socket_path);
 }
 
+std::string AiReranker::build_effective_cache_key(const std::vector<Candidate>& candidates,
+                                                  const AiRerankRequest& request) const {
+    if (config_.mode == "generate") {
+        std::ostringstream key;
+        key << "gen:" << config_.max_generated_words << '\n'
+            << config_.model << '\n'
+            << request.context_text << '\n'
+            << request.prefix << '\n'
+            << (request.sentence_start ? '1' : '0') << '\n'
+            << (request.next_word_mode ? '1' : '0');
+        return key.str();
+    }
+    return build_cache_key(candidates, request, config_.model);
+}
+
 std::optional<std::vector<Candidate>> AiReranker::try_cached_rerank(
     const std::vector<Candidate>& candidates,
     const AiRerankRequest& request) const {
-    if (!config_.enabled || candidates.size() < 2) {
+    if (!config_.enabled) {
+        return std::nullopt;
+    }
+    const bool is_gen = (config_.mode == "generate");
+    if (!is_gen && candidates.size() < 2) {
         return std::nullopt;
     }
 
-    const std::string cache_key = build_cache_key(candidates, request, config_.model);
+    const std::string cache_key = build_effective_cache_key(candidates, request);
     std::lock_guard<std::mutex> lock(cache_mutex());
     auto it = ranking_cache().find(cache_key);
     if (it == ranking_cache().end()) {
         return std::nullopt;
     }
     log_debug("cache hit");
-    return apply_ranking(candidates, it->second);
+    return is_gen ? merge_generated_candidates(candidates, it->second)
+                  : apply_ranking(candidates, it->second);
 }
 
 std::vector<Candidate> AiReranker::rerank(const std::vector<Candidate>& candidates,
@@ -289,7 +313,8 @@ std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
     const CancelCheck& is_cancelled,
     void* persistent_curl_handle,
     const TransportFn& transport_override) const {
-    if (!is_enabled() || candidates.size() < 2) {
+    const bool is_gen = (config_.mode == "generate");
+    if (!is_enabled() || (!is_gen && candidates.size() < 2)) {
         if (config_.debug_logging) {
             log_debug("skip: disabled or insufficient candidates");
         }
@@ -305,13 +330,14 @@ std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
         return std::nullopt;
     }
 
-    const std::string cache_key = build_cache_key(candidates, request, config_.model);
+    const std::string cache_key = build_effective_cache_key(candidates, request);
     {
         std::lock_guard<std::mutex> lock(cache_mutex());
         auto it = ranking_cache().find(cache_key);
         if (it != ranking_cache().end()) {
             log_debug("cache hit");
-            return apply_ranking(candidates, it->second);
+            return is_gen ? merge_generated_candidates(candidates, it->second)
+                          : apply_ranking(candidates, it->second);
         }
     }
 
@@ -319,8 +345,9 @@ std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
         return std::nullopt;
     }
 
-    const std::string output_text =
-        request_ranking(candidates, request, is_cancelled, persistent_curl_handle, transport_override);
+    const std::string output_text = is_gen
+        ? request_generation(request, is_cancelled, persistent_curl_handle, transport_override)
+        : request_ranking(candidates, request, is_cancelled, persistent_curl_handle, transport_override);
     if (is_cancelled && is_cancelled()) {
         return std::nullopt;
     }
@@ -329,7 +356,9 @@ std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
         return std::nullopt;
     }
 
-    const auto ranked_words = parse_ranked_words(output_text);
+    const auto ranked_words = is_gen
+        ? parse_generated_continuations(output_text, request, config_.max_generated_words)
+        : parse_ranked_words(output_text);
     if (ranked_words.empty()) {
         log_debug("fallback: AI response could not be parsed");
         return std::nullopt;
@@ -345,13 +374,20 @@ std::optional<std::vector<Candidate>> AiReranker::rerank_async_job(
         }
     }
 
-    log_debug("AI rerank applied");
-    return apply_ranking(candidates, ranked_words);
+    log_debug(is_gen ? "AI continuation applied" : "AI rerank applied");
+    return is_gen ? merge_generated_candidates(candidates, ranked_words)
+                  : apply_ranking(candidates, ranked_words);
 }
 
 bool AiReranker::should_rerank(const std::vector<Candidate>& candidates,
-                               const AiRerankRequest& /* request */) const {
-    if (!is_enabled() || candidates.size() < 2) {
+                               const AiRerankRequest& request) const {
+    if (!is_enabled()) {
+        return false;
+    }
+    if (config_.mode == "generate") {
+        return request.context_text.size() >= 2;
+    }
+    if (candidates.size() < 2) {
         return false;
     }
 
@@ -444,6 +480,153 @@ std::vector<Candidate> AiReranker::apply_ranking(const std::vector<Candidate>& c
     }
 
     return ranked;
+}
+
+std::vector<std::string> AiReranker::parse_generated_continuations(
+    const std::string& raw_completion,
+    const AiRerankRequest& request,
+    int max_words) {
+    if (raw_completion.empty() || max_words <= 0) return {};
+
+    std::string cleaned = raw_completion;
+    // Strip leading quotes/CR/LF.
+    while (!cleaned.empty() &&
+           (cleaned.front() == '\r' || cleaned.front() == '\n' ||
+            cleaned.front() == '"' || cleaned.front() == '`')) {
+        cleaned.erase(cleaned.begin());
+    }
+    // Truncate at first sentence boundary / newline / semicolon.
+    for (std::size_t i = 0; i < cleaned.size(); ++i) {
+        const char ch = cleaned[i];
+        if (ch == '\n' || ch == '\r' || ch == '.' || ch == '!' || ch == '?' || ch == ';') {
+            cleaned.resize(i);
+            break;
+        }
+    }
+    // Trim trailing spaces and quotes.
+    while (!cleaned.empty() &&
+           (std::isspace(static_cast<unsigned char>(cleaned.back())) ||
+            cleaned.back() == '"' || cleaned.back() == '`')) {
+        cleaned.pop_back();
+    }
+    if (cleaned.empty()) return {};
+
+    auto split_tokens = [](const std::string& text) {
+        std::istringstream iss(text);
+        std::vector<std::string> out;
+        std::string tok;
+        while (iss >> tok) {
+            while (!tok.empty() && (tok.back() == ',' || tok.back() == ':' || tok.back() == '"')) {
+                tok.pop_back();
+            }
+            if (!tok.empty()) out.push_back(std::move(tok));
+        }
+        return out;
+    };
+
+    std::vector<std::string> out;
+    if (request.next_word_mode || request.prefix.empty()) {
+        auto tokens = split_tokens(cleaned);
+        if (tokens.empty()) return {};
+        if (static_cast<int>(tokens.size()) > max_words) {
+            tokens.resize(static_cast<std::size_t>(max_words));
+        }
+        // Emit progressive 1-3 word continuations, longest phrase first.
+        for (std::size_t len = tokens.size(); len >= 1; --len) {
+            std::string phrase;
+            for (std::size_t i = 0; i < len; ++i) {
+                if (i > 0) phrase.push_back(' ');
+                phrase += tokens[i];
+            }
+            if (request.sentence_start) {
+                phrase = text_utils::capitalize_for_display(phrase);
+            }
+            out.push_back(std::move(phrase));
+        }
+        return out;
+    }
+
+    // Prefix mode: if completion starts with whitespace, the typed word is already finished.
+    if (std::isspace(static_cast<unsigned char>(cleaned.front()))) {
+        return {};
+    }
+
+    const std::string combined = request.prefix + cleaned;
+    auto tokens = split_tokens(combined);
+    if (tokens.empty()) return {};
+    if (static_cast<int>(tokens.size()) > max_words) {
+        tokens.resize(static_cast<std::size_t>(max_words));
+    }
+    const std::string first_folded = text_utils::fold_for_matching(tokens[0]);
+    const std::string prefix_folded = text_utils::fold_for_matching(request.prefix);
+    if (first_folded.rfind(prefix_folded, 0) != 0) {
+        return {};
+    }
+    // Skip echoing just the identical prefix with no completion.
+    if (tokens.size() == 1 && first_folded == prefix_folded) {
+        return {};
+    }
+
+    // Offer multi-word continuation (up to 2 words) + single completed word.
+    const std::size_t phrase_len = std::min<std::size_t>(tokens.size(), 2);
+    if (phrase_len >= 2) {
+        std::string phrase = tokens[0] + " " + tokens[1];
+        if (request.sentence_start) {
+            phrase = text_utils::capitalize_for_display(phrase);
+        }
+        out.push_back(std::move(phrase));
+    }
+    if (first_folded != prefix_folded) {
+        out.push_back(request.sentence_start
+                          ? text_utils::capitalize_for_display(tokens[0])
+                          : tokens[0]);
+    }
+    return out;
+}
+
+std::vector<Candidate> AiReranker::merge_generated_candidates(
+    const std::vector<Candidate>& tier1,
+    const std::vector<std::string>& generated) {
+    if (generated.empty()) return tier1;
+
+    std::vector<Candidate> merged;
+    merged.reserve(generated.size() + tier1.size());
+    std::vector<std::string> seen;
+    seen.reserve(generated.size() + tier1.size());
+
+    auto already_seen = [&](const std::string& w) {
+        const std::string folded = to_lower_ascii(w);
+        return std::find(seen.begin(), seen.end(), folded) != seen.end();
+    };
+
+    int gen_score = 1000000;
+    for (const auto& g : generated) {
+        if (g.empty() || already_seen(g)) continue;
+        seen.push_back(to_lower_ascii(g));
+        merged.push_back({g, gen_score});
+        gen_score -= 100;
+    }
+    for (const auto& c : tier1) {
+        if (already_seen(c.word)) continue;
+        seen.push_back(to_lower_ascii(c.word));
+        merged.push_back(c);
+    }
+    return merged;
+}
+
+std::string AiReranker::extract_completion_text(const std::string& response_body) {
+    nlohmann::json parsed = nlohmann::json::parse(response_body, nullptr, false);
+    if (parsed.is_discarded()) {
+        return {};
+    }
+    if (parsed.contains("choices") && parsed["choices"].is_array() &&
+        !parsed["choices"].empty()) {
+        const auto& choice = parsed["choices"][0];
+        if (choice.contains("text") && choice["text"].is_string()) {
+            return choice["text"].get<std::string>();
+        }
+    }
+    return extract_chat_content(response_body);
 }
 
 std::string AiReranker::build_cache_key(const std::vector<Candidate>& candidates,
@@ -639,6 +822,73 @@ std::string AiReranker::request_ranking(const std::vector<Candidate>& candidates
     }
 
     return extract_chat_content(response_body);
+}
+
+std::string AiReranker::request_generation(const AiRerankRequest& request,
+                                           const CancelCheck& is_cancelled,
+                                           void* persistent_curl_handle,
+                                           const TransportFn& transport_override) const {
+    const auto creds = resolve_credentials(config_);
+    if (creds.force_disabled) {
+        return {};
+    }
+    const bool local = is_local_endpoint(creds.api_base, config_.unix_socket_path);
+    if (creds.api_key.empty() && !local) {
+        return {};
+    }
+
+    if (const char* test_response = std::getenv("LINUXCOMPLETE_AI_TEST_RESPONSE")) {
+        return test_response;
+    }
+
+    const int max_tokens = std::clamp(config_.max_generated_words * 4, 6, 16);
+    nlohmann::json payload = {
+        {"model", creds.model},
+        {"prompt", request.context_text},
+        {"max_tokens", max_tokens},
+        {"temperature", 0.0},
+        {"stop", nlohmann::json::array({"\n", ".", "!", "?", ";"})}
+    };
+
+    const std::string payload_str = payload.dump();
+    const std::string endpoint =
+        compose_endpoint(creds.api_base, config_.unix_socket_path, "/completions");
+
+    log_debug("sending completion request to " + endpoint);
+
+    std::string response_body;
+    if (transport_override) {
+        response_body = transport_override(endpoint, payload_str, creds.api_key,
+                                           config_.unix_socket_path, config_.timeout_ms,
+                                           is_cancelled);
+    } else if (persistent_curl_handle) {
+        response_body = perform_http_post(static_cast<CURL*>(persistent_curl_handle),
+                                          endpoint, payload_str, creds.api_key,
+                                          config_.unix_socket_path, config_.timeout_ms,
+                                          is_cancelled);
+    } else {
+        ensure_curl_global_init();
+        CurlHandleGuard guard(curl_easy_init());
+        response_body = perform_http_post(guard.handle, endpoint, payload_str, creds.api_key,
+                                          config_.unix_socket_path, config_.timeout_ms,
+                                          is_cancelled);
+    }
+
+    if (response_body.empty()) {
+        log_debug("completion transport returned empty response");
+        return {};
+    }
+
+    nlohmann::json probe = nlohmann::json::parse(response_body, nullptr, false);
+    if (!probe.is_discarded() && probe.contains("error") && probe["error"].is_object()) {
+        const auto& err = probe["error"];
+        const std::string code = err.value("code", err.value("type", std::string{"unknown"}));
+        const std::string message = err.value("message", std::string{"(no message)"});
+        log_debug("AI completion API error [" + code + "]: " + message);
+        return {};
+    }
+
+    return extract_completion_text(response_body);
 }
 
 // ---------------------------------------------------------------------------

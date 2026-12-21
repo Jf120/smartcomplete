@@ -39,7 +39,15 @@ void load_predictor_config_from_file(const std::filesystem::path& path, Predicto
     read_int("ai_timeout_ms", config.ai_timeout_ms);
     read_int("ai_debounce_ms", config.ai_debounce_ms);
     read_str("ai_unix_socket_path", config.ai_unix_socket_path);
+    read_str("ai_mode", config.ai_mode);
+    read_int("ai_max_words", config.ai_max_words);
     read_int("ai_uncertainty_gap_threshold", config.ai_uncertainty_gap_threshold);
+    if (parsed.contains("languages") && parsed["languages"].is_array()) {
+        config.languages.clear();
+        for (const auto& item : parsed["languages"]) {
+            if (item.is_string()) config.languages.push_back(item.get<std::string>());
+        }
+    }
     if (parsed.contains("ai_max_cache_entries") && parsed["ai_max_cache_entries"].is_number_integer()) {
         config.ai_max_cache_entries = parsed["ai_max_cache_entries"].get<std::size_t>();
     }
@@ -85,7 +93,12 @@ void apply_predictor_env_overrides(PredictorConfig& config) {
     env_bool("LINUXCOMPLETE_AI_DEBUG", config.ai_debug_logging);
     env_int("LINUXCOMPLETE_AI_TIMEOUT_MS", config.ai_timeout_ms);
     env_int("LINUXCOMPLETE_AI_DEBOUNCE_MS", config.ai_debounce_ms);
+    env_int("LINUXCOMPLETE_AI_MAX_WORDS", config.ai_max_words);
     env_int("LINUXCOMPLETE_AI_GAP_THRESHOLD", config.ai_uncertainty_gap_threshold);
+
+    if (const char* mode = std::getenv("LINUXCOMPLETE_AI_MODE")) {
+        config.ai_mode = mode;
+    }
 
     if (const char* model = std::getenv("LINUXCOMPLETE_AI_MODEL")) {
         config.ai_model = model;

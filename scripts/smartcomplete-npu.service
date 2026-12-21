@@ -1,0 +1,16 @@
+[Unit]
+Description=SmartComplete Intel NPU Autocomplete Server (OpenVINO GenAI)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/smartcomplete/npu_autocomplete_server.py --host 127.0.0.1 --port 11439 --device NPU --idle-unload-seconds 600
+Restart=on-failure
+RestartSec=3
+Nice=5
+CPUQuota=100%
+MemoryMax=1500M
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

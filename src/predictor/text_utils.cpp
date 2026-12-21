@@ -15,8 +15,32 @@ std::string to_lower_ascii(std::string text) {
 
 std::string fold_for_matching(std::string text) {
     text = to_lower_ascii(std::move(text));
-    text.erase(std::remove(text.begin(), text.end(), '\''), text.end());
-    return text;
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c == '\'') {
+            ++i;
+            continue;
+        }
+        // Fold Spanish UTF-8 diacritics (2-byte 0xC3 XX sequences).
+        if (c == 0xC3 && i + 1 < text.size()) {
+            const unsigned char next = static_cast<unsigned char>(text[i + 1]);
+            switch (next) {
+                case 0xA1: case 0x81: out.push_back('a'); i += 2; continue; // á Á
+                case 0xA9: case 0x89: out.push_back('e'); i += 2; continue; // é É
+                case 0xAD: case 0x8D: out.push_back('i'); i += 2; continue; // í Í
+                case 0xB3: case 0x93: out.push_back('o'); i += 2; continue; // ó Ó
+                case 0xBA: case 0x9A: case 0xBC: case 0x9C:
+                    out.push_back('u'); i += 2; continue; // ú Ú ü Ü
+                case 0xB1: case 0x91: out.push_back('n'); i += 2; continue; // ñ Ñ
+                default: break;
+            }
+        }
+        out.push_back(static_cast<char>(c));
+        ++i;
+    }
+    return out;
 }
 
 std::string capitalize_for_display(const std::string& word) {

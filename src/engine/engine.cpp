@@ -59,6 +59,10 @@ LinuxCompleteEngine::LinuxCompleteEngine(fcitx::Instance* instance)
     }
     apply_predictor_env_overrides(config);
 
+    if (const char* dbg = std::getenv("LINUXCOMPLETE_DEBUG")) {
+        debug_logging_ = (std::string(dbg) == "1" || std::string(dbg) == "true");
+    }
+
     context_buffer_ = RollingContextBuffer(config.context_buffer_max_chars);
 
     AiRerankerConfig ai_config;
@@ -74,6 +78,8 @@ LinuxCompleteEngine::LinuxCompleteEngine(fcitx::Instance* instance)
     ai_config.api_key_file = config.ai_api_key_file;
     ai_config.debounce_ms = config.ai_debounce_ms;
     ai_config.unix_socket_path = config.ai_unix_socket_path;
+    ai_config.mode = config.ai_mode;
+    ai_config.max_generated_words = config.ai_max_words;
     async_reranker_ = std::make_unique<AsyncAiReranker>(std::move(ai_config));
 
     predictor_ = std::make_unique<Predictor>(config);
@@ -159,17 +165,37 @@ void LinuxCompleteEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputCont
 // Key event handling
 // ═══════════════════════════════════════════
 
-bool LinuxCompleteEngine::is_protected_field(fcitx::InputContext* ic) const {
+bool LinuxCompleteEngine::is_bypass_field(fcitx::InputContext* ic) const {
     if (!ic) return false;
     const auto flags = ic->capabilityFlags();
     return flags.test(fcitx::CapabilityFlag::Url) ||
-           flags.test(fcitx::CapabilityFlag::Password) ||
-           flags.test(fcitx::CapabilityFlag::Sensitive);
+           flags.test(fcitx::CapabilityFlag::Password);
+}
+
+bool LinuxCompleteEngine::is_sensitive_field(fcitx::InputContext* ic) const {
+    if (!ic) return false;
+    return ic->capabilityFlags().test(fcitx::CapabilityFlag::Sensitive);
+}
+
+bool LinuxCompleteEngine::is_protected_field(fcitx::InputContext* ic) const {
+    return is_bypass_field(ic) || is_sensitive_field(ic);
+}
+
+void LinuxCompleteEngine::debug_log_once(fcitx::InputContext* ic, const std::string& reason) {
+    if (!debug_logging_ || !ic) return;
+    if (last_logged_bypass_uuid_ == ic->uuid() && last_logged_bypass_reason_ == reason) return;
+    last_logged_bypass_uuid_ = ic->uuid();
+    last_logged_bypass_reason_ = reason;
+    std::cerr << "[SmartComplete][debug] program=\"" << ic->program()
+              << "\" reason=" << reason << std::endl;
 }
 
 bool LinuxCompleteEngine::bypass_protected_field(fcitx::InputContext* ic) {
-    if (!is_protected_field(ic)) return false;
-    // Never inject a completion or retain context from URL/password/sensitive fields.
+    if (!is_bypass_field(ic)) return false;
+    debug_log_once(ic, ic->capabilityFlags().test(fcitx::CapabilityFlag::Password)
+                           ? "bypass:Password"
+                           : "bypass:Url");
+    // Never inject a completion or retain context from URL/password fields.
     if (predictor_) predictor_->on_sentence_boundary();
     reset_context_and_generation();
     current_candidates_.clear();
@@ -277,12 +303,20 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         reset_context_and_generation();
     }
 
+    const bool sensitive = is_sensitive_field(ic);
+    if (sensitive) {
+        debug_log_once(ic, "sensitive:tier1_only");
+        reset_context_and_generation();
+    }
+
     // Keep application shortcuts out of prediction and candidate acceptance.
     // Flush only literal input, never the highlighted completion.
     if (key.states().test(fcitx::KeyState::Ctrl) ||
         key.states().test(fcitx::KeyState::Alt) ||
+        key.states().test(fcitx::KeyState::Super) ||
         key.sym() == FcitxKey_Control_L || key.sym() == FcitxKey_Control_R ||
-        key.sym() == FcitxKey_Alt_L || key.sym() == FcitxKey_Alt_R) {
+        key.sym() == FcitxKey_Alt_L || key.sym() == FcitxKey_Alt_R ||
+        key.sym() == FcitxKey_Super_L || key.sym() == FcitxKey_Super_R) {
         if (!predictor_->buffer().empty()) {
             ic->commitString(predictor_->buffer());
             predictor_->clear_buffer();
@@ -298,9 +332,9 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     // ── Pass-through for blocklisted programs (terminals, shells) ──
     // Shell tab-completion + autocorrection would fight each other,
     // and emoji shortcodes in a terminal are just noise.
-    // Matches by prefix (case-insensitive), so "kitty" also catches
-    // "kittyfloat", "kittyterm" and other custom window class variants.
+    // Matches exactly, or by prefix for entries >= 4 chars.
     if (predictor_ && predictor_->is_program_disabled(ic->program())) {
+        debug_log_once(ic, "bypass:blocklist");
         // Flush any pending buffer and stay out of the way.
         if (!predictor_->buffer().empty()) {
             ic->commitString(predictor_->buffer());
@@ -326,8 +360,10 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         if (idx < 0) return false;
         commit_candidate(ic, current_candidates_[idx].word);
         ic->commitString(punct);
-        context_buffer_.append(punct);
-        bump_generation();
+        if (!sensitive) {
+            context_buffer_.append(punct);
+            bump_generation();
+        }
         // Keep rolling context across sentences so Tier 2 retains recent history.
         if (sentence_end) predictor_->on_sentence_boundary();
         current_candidates_.clear();
@@ -340,14 +376,16 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     auto flush_buffer_with_punct = [&](const std::string& punct, bool sentence_end) {
         if (!predictor_->buffer().empty()) {
             const std::string buf = predictor_->buffer();
-            if (buf.length() >= 3) predictor_->learn_word(buf);
+            if (!sensitive && buf.length() >= 3) predictor_->learn_word(buf);
             ic->commitString(buf);
-            context_buffer_.append(buf);
+            if (!sensitive) context_buffer_.append(buf);
             predictor_->on_word_boundary();
         }
         ic->commitString(punct);
-        context_buffer_.append(punct);
-        bump_generation();
+        if (!sensitive) {
+            context_buffer_.append(punct);
+            bump_generation();
+        }
         if (sentence_end) predictor_->on_sentence_boundary();
         current_candidates_.clear();
         clear_state(ic);
@@ -412,7 +450,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     // ── Enter: commit raw buffer and let the app insert a newline ──
     if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
         if (!predictor_->buffer().empty()) {
-            if (predictor_->buffer().length() >= 3) predictor_->learn_word(predictor_->buffer());
+            if (!sensitive && predictor_->buffer().length() >= 3) predictor_->learn_word(predictor_->buffer());
             ic->commitString(predictor_->buffer());
             predictor_->on_word_boundary();
         }
@@ -447,13 +485,13 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         }
         if (!predictor_->buffer().empty()) {
             const std::string buf = predictor_->buffer();
-            if (buf.length() >= 3) predictor_->learn_word(buf);
+            if (!sensitive && buf.length() >= 3) predictor_->learn_word(buf);
             ic->commitString(buf + " ");
-            context_buffer_.append(buf + " ");
+            if (!sensitive) context_buffer_.append(buf + " ");
             predictor_->on_word_boundary();
         } else {
             ic->commitString(" ");
-            context_buffer_.append(" ");
+            if (!sensitive) context_buffer_.append(" ");
         }
         current_candidates_.clear();
         selected_index_ = -1;
@@ -523,14 +561,14 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     if (!predictor_->buffer().empty()) {
         const std::string buf = predictor_->buffer();
         ic->commitString(buf);
-        context_buffer_.append(buf);
+        if (!sensitive) context_buffer_.append(buf);
         predictor_->clear_buffer();
         current_candidates_.clear();
         clear_state(ic);
     }
 
     const auto sym = key.sym();
-    if (sym >= 0x20 && sym <= 0x7e) {
+    if (!sensitive && sym >= 0x20 && sym <= 0x7e) {
         context_buffer_.append(std::string(1, static_cast<char>(sym)));
         bump_generation();
     } else {
@@ -544,6 +582,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
 
 void LinuxCompleteEngine::commit_candidate(fcitx::InputContext* ic, const std::string& word) {
     if (bypass_protected_field(ic)) return;
+    const bool sensitive = is_sensitive_field(ic);
     const std::string buffer = predictor_->buffer();
 
     // Emoji candidate: extract emoji character before the space.
@@ -551,8 +590,10 @@ void LinuxCompleteEngine::commit_candidate(fcitx::InputContext* ic, const std::s
         auto sp = word.find(' ');
         const std::string emoji = sp != std::string::npos ? word.substr(0, sp) : word;
         ic->commitString(emoji);
-        context_buffer_.append(emoji);
-        bump_generation();
+        if (!sensitive) {
+            context_buffer_.append(emoji);
+            bump_generation();
+        }
         predictor_->clear_buffer();
         current_candidates_.clear();
         clear_state(ic);
@@ -560,14 +601,18 @@ void LinuxCompleteEngine::commit_candidate(fcitx::InputContext* ic, const std::s
     }
 
     const std::string final_word = text_utils::match_case_to_buffer(buffer, word);
-    if (final_word.find(' ') != std::string::npos)
-        predictor_->on_text_accepted(final_word);
-    else
-        predictor_->on_word_accepted(final_word);
+    if (!sensitive) {
+        if (final_word.find(' ') != std::string::npos)
+            predictor_->on_text_accepted(final_word);
+        else
+            predictor_->on_word_accepted(final_word);
+    }
 
     ic->commitString(final_word);
-    context_buffer_.append(final_word);
-    bump_generation();
+    if (!sensitive) {
+        context_buffer_.append(final_word);
+        bump_generation();
+    }
     predictor_->clear_buffer();
     current_candidates_.clear();
     clear_state(ic);
@@ -598,7 +643,7 @@ void LinuxCompleteEngine::schedule_async_rerank(fcitx::InputContext* ic,
                                                 AiRerankRequest request,
                                                 std::string expected_buffer,
                                                 bool next_word_mode) {
-    if (!ic || !async_reranker_ || !async_reranker_->is_enabled() || candidates.size() < 2) {
+    if (!ic || is_protected_field(ic) || !async_reranker_ || !async_reranker_->is_enabled()) {
         return;
     }
     if (!async_reranker_->should_rerank(candidates, request)) {
@@ -619,7 +664,7 @@ void LinuxCompleteEngine::schedule_async_rerank(fcitx::InputContext* ic,
                 if (done_gen != generation_.load(std::memory_order_acquire)) return;
                 auto* target_ic = ic_ref.get();
                 if (!target_ic) return;
-                if (bypass_protected_field(target_ic)) return;
+                if (bypass_protected_field(target_ic) || is_sensitive_field(target_ic)) return;
                 if (!predictor_ || predictor_->buffer() != expected_buffer) return;
 
                 current_candidates_ = std::move(ranked);
@@ -673,7 +718,7 @@ void LinuxCompleteEngine::update_candidates(fcitx::InputContext* ic) {
             current_candidates_.push_back(c);
         }
 
-        if (async_reranker_ && async_reranker_->is_enabled() && current_candidates_.size() >= 2) {
+        if (!is_sensitive_field(ic) && async_reranker_ && async_reranker_->is_enabled()) {
             AiRerankRequest req{
                 buffer,
                 predictor_->previous_word(),
@@ -706,7 +751,7 @@ void LinuxCompleteEngine::update_next_word_candidates(fcitx::InputContext* ic) {
             current_candidates_.push_back({ng.word, ng.score});
         }
 
-        if (async_reranker_ && async_reranker_->is_enabled() && current_candidates_.size() >= 2) {
+        if (!is_sensitive_field(ic) && async_reranker_ && async_reranker_->is_enabled()) {
             AiRerankRequest req{
                 "",
                 predictor_->previous_word(),
@@ -839,14 +884,18 @@ bool LinuxCompleteEngine::apply_space_autocorrect(fcitx::InputContext* ic, bool&
         const auto del = static_cast<unsigned int>(fcitx::utf8::length(prev_word)) + 1u;
         ic->deleteSurroundingText(-static_cast<int>(del), del);
         ic->commitString(correction.replacement + " ");
-        context_buffer_.replace_suffix(del, correction.replacement + " ");
+        if (!is_sensitive_field(ic)) {
+            context_buffer_.replace_suffix(del, correction.replacement + " ");
+        }
         predictor_->replace_last_committed_and_current(correction.replacement);
         swallow_space = true;
         return true;
     }
 
     ic->commitString(correction.replacement + " ");
-    context_buffer_.append(correction.replacement + " ");
+    if (!is_sensitive_field(ic)) {
+        context_buffer_.append(correction.replacement + " ");
+    }
     predictor_->replace_current_word(correction.replacement);
     swallow_space = true;
     return true;
