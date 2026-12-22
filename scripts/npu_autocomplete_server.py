@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_MODEL_NAME = "llama-3.2-1b-npu-ov"
+DEFAULT_MODEL_NAME = "llama-3.2-1b-base-npu-ov"
 DEFAULT_MODEL_DIR = str(
-    Path.home() / ".local" / "share" / "smartcomplete" / "models" / "llama-3.2-1b-npu-ov"
+    Path.home() / ".local" / "share" / "smartcomplete" / "models" / "llama-3.2-1b-base-npu-ov"
 )
 DEFAULT_CACHE_DIR = str(
     Path.home() / ".cache" / "smartcomplete" / "openvino-npu-cache"
@@ -64,6 +64,20 @@ def _clean_continuation(text: str, prompt: str) -> str:
     if cleaned and prompt.endswith(" ") and not cleaned.startswith(" "):
         return cleaned
     return f" {cleaned}" if cleaned and not prompt.endswith(" ") and not cleaned[0] in ".,;:!?)']\"”’" else cleaned
+
+
+def _trim_raw_continuation(raw: str, prompt: str, max_words: int = 3) -> str:
+    """Trim base-model raw output to 1-3 clean words stopping at punctuation/newline."""
+    text = raw
+    for stop in ("\n", ".", "!", "?", ","):
+        idx = text.find(stop)
+        if idx != -1:
+            text = text[:idx]
+    cleaned = _clean_continuation(text, prompt)
+    words = cleaned.strip().split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words])
+    return cleaned.strip()
 
 
 def _mock_complete(prompt: str) -> tuple[str, float]:
@@ -380,9 +394,10 @@ class InferenceBackend:
         cache_dir: str,
         idle_unload_seconds: int,
         mock: bool,
-        min_confidence: float = 0.15,
+        min_confidence: float = 0.16,
         language_filter: bool = True,
-        prompt_mode: str = "instruct",
+        prompt_mode: str = "raw",
+        max_completion_tokens: int = 4,
     ) -> None:
         self.model_dir = model_dir
         self.model_name = model_name
@@ -395,6 +410,7 @@ class InferenceBackend:
         self.min_confidence = max(0.0, min(1.0, float(min_confidence)))
         self.language_filter = bool(language_filter)
         self.prompt_mode = prompt_mode
+        self.max_completion_tokens = max(0, int(max_completion_tokens))
 
         self._lock = threading.Lock()
         self._ov: OpenVinoGenAiPy | OpenVinoGenAiC | None = None
@@ -535,6 +551,8 @@ class InferenceBackend:
         stops: list[str] | None,
     ) -> tuple[str, float | None, str | None]:
         max_tokens = max(1, min(int(max_tokens), 256))
+        if self.max_completion_tokens > 0:
+            max_tokens = min(max_tokens, self.max_completion_tokens)
         if self.mock:
             raw, conf = _mock_complete(prompt)
             text = self._apply_stops(raw, stops)
@@ -550,7 +568,7 @@ class InferenceBackend:
                 apply_chat_template=False,
                 repetition_penalty=1.1,
             )
-            cleaned = _clean_continuation(raw, prompt)
+            cleaned = _trim_raw_continuation(raw, prompt, max_words=3)
         else:
             wrapped = _wrap_continuation_prompt(prompt)
             raw, conf = self._raw_generate(
@@ -647,6 +665,7 @@ def make_handler(backend: InferenceBackend) -> type[BaseHTTPRequestHandler]:
                         "min_confidence": backend.min_confidence,
                         "language_filter": backend.language_filter,
                         "prompt_mode": backend.prompt_mode,
+                        "max_completion_tokens": backend.max_completion_tokens,
                     },
                 )
                 return
@@ -766,7 +785,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-confidence",
         type=float,
-        default=float(os.environ.get("SMARTCOMPLETE_NPU_MIN_CONFIDENCE", "0.15")),
+        default=float(os.environ.get("SMARTCOMPLETE_NPU_MIN_CONFIDENCE", "0.16")),
         help="Drop completions below this approx. per-token confidence (0.0 disables).",
     )
     parser.add_argument(
@@ -777,9 +796,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--prompt-mode",
-        default=os.environ.get("SMARTCOMPLETE_NPU_PROMPT_MODE", "instruct"),
+        default=os.environ.get("SMARTCOMPLETE_NPU_PROMPT_MODE", "raw"),
         choices=["instruct", "raw"],
-        help="Use 'instruct' wrapper (for -Instruct models) or 'raw' (for base models).",
+        help="Use 'raw' (for base models) or 'instruct' wrapper (for -Instruct models).",
+    )
+    parser.add_argument(
+        "--max-completion-tokens",
+        type=int,
+        default=int(os.environ.get("SMARTCOMPLETE_NPU_MAX_COMPLETION_TOKENS", "4")),
+        help="Cap /v1/completions max_tokens for snappy latency (0 = caller controls).",
     )
     parser.add_argument(
         "--mock", action="store_true", help="Run without OpenVINO weights (for tests/smoke checks)."
@@ -799,6 +824,7 @@ def main() -> int:
         min_confidence=args.min_confidence,
         language_filter=(args.language_filter == "on"),
         prompt_mode=args.prompt_mode,
+        max_completion_tokens=args.max_completion_tokens,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
     server.daemon_threads = True

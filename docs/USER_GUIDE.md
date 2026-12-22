@@ -43,7 +43,7 @@ systemctl --user restart omarchy-fcitx5.service
 This script:
 1. Installs `intel-npu-driver`, `intel-npu-compiler`, and `uv`, and grants your user `rw` access to `/dev/accel/accel0` (`render` group + ACL).
 2. Creates an isolated Python 3.12 venv (`~/.local/share/smartcomplete/venv`) with Intel's AVX2-enabled `openvino-genai` wheel.
-3. Downloads `llmware/llama-3.2-1b-instruct-npu-ov` (~700 MB symmetric INT4) to `~/.local/share/smartcomplete/models/llama-3.2-1b-npu-ov`.
+3. Exports `unsloth/Llama-3.2-1B` (base, ~744 MB symmetric channel-wise INT4) to `~/.local/share/smartcomplete/models/llama-3.2-1b-base-npu-ov` using a temporary CPU-only `optimum-intel` venv (`torch==2.8.0+cpu`).
 4. Installs and enables `smartcomplete-npu.service` (`systemd --user`) on `http://127.0.0.1:11439`.
 5. Runs a health check and a 12-prompt EN/ES latency benchmark.
 
@@ -122,7 +122,7 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
     "ai_rerank_enabled": true,
     "ai_mode": "generate",
     "ai_max_words": 3,
-    "ai_model": "llama-3.2-1b-npu-ov",
+    "ai_model": "llama-3.2-1b-base-npu-ov",
     "ai_api_base": "http://127.0.0.1:11439/v1",
     "ai_debounce_ms": 90,
     "ai_timeout_ms": 800,
@@ -148,7 +148,7 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
 | `ai_rerank_enabled` | `false` | Enables async Tier 2 AI calls. |
 | `ai_mode` | `"rerank"` | `"rerank"` reorders Tier 1 hits; `"generate"` predicts 1–3 word continuations via `/v1/completions`. |
 | `ai_max_words` | `3` | Maximum progressive words generated in `"generate"` mode. |
-| `ai_model` | `"gpt-4o-mini"` | Model name sent in API requests (`"llama-3.2-1b-npu-ov"` for the local NPU server). |
+| `ai_model` | `"gpt-4o-mini"` | Model name sent in API requests (`"llama-3.2-1b-base-npu-ov"` for the local NPU server). |
 | `ai_api_base` | *(OpenAI default)* | Base URL (`"http://127.0.0.1:11439/v1"` for local NPU). |
 | `ai_unix_socket_path` | `""` | Optional Unix domain socket path for zero-TCP IPC. |
 | `ai_api_key_env` / `ai_api_key_file` | `""` | Env var name or file path holding a Bearer token (not needed for local NPU). |
@@ -173,7 +173,7 @@ Because `smartcomplete-npu.service` speaks standard OpenAI HTTP on `127.0.0.1:11
 curl --noproxy 127.0.0.1 -sf http://127.0.0.1:11439/health
 ```
 ```json
-{"status": "ok", "device": "NPU", "backend": "openvino_genai_py", "model": "llama-3.2-1b-npu-ov", "loaded": true}
+{"status": "ok", "device": "NPU", "backend": "openvino_genai_py", "model": "llama-3.2-1b-base-npu-ov", "loaded": true, "min_confidence": 0.16, "language_filter": true, "prompt_mode": "raw", "max_completion_tokens": 4}
 ```
 
 ### Text completion (`/v1/completions`)

@@ -22,6 +22,7 @@ This document records every major technical and product decision made in this fo
 | [ADR-010](#adr-010-isolated-uv-python-312-venv-with-intels-avx2-openvino-genai-wheel) | Isolated `uv` Venv + Intel AVX2 `openvino-genai` Wheel | Accepted | Packaging |
 | [ADR-011](#adr-011-continuation-prompt-wrapper--chat-template-eos-stopping) | Continuation Prompt Wrapper & Chat-Template EOS | Accepted | Prompting |
 | [ADR-012](#adr-012-corpus-calibrated-bilingual-data-qwerty-autocorrect-backspace-undo--personal-bigram-weighting) | Corpus Bilingual Data, QWERTY Autocorrect & Undo | Accepted | NLP / UX |
+| [ADR-013](#adr-013-phase-5b--base-causal-model-llama-32-1b-symmetric-int4--confidence-gating--language-filter) | Base Causal Model + Confidence Gating + Lang Filter | Accepted | Local AI |
 
 ---
 
@@ -223,3 +224,30 @@ This document records every major technical and product decision made in this fo
      - Added periodic autosave every 25 completed words and common Spanish sentence starters (`hola`, `buenos`, `buenas`, `gracias`, etc.).
 - **Why / Trade-offs:** Deterministic `< 2 ms` Tier 1 autocorrect fixes everyday English and Spanish typos and missing accents immediately on `Space` without waiting on or trusting an LLM to rewrite valid words. Instant `Backspace` undo ensures false positives are fixed in one keystroke and never happen twice.
 - **Outcome:** `feat/phase5a-autocorrect-and-learning`; **19/19 CTest passed (100%) in 22.51 sec**, zero compiler warnings (`94,607` combined dictionary words, `45,000` indexed autocorrect words, `3,928` unambiguous accents).
+
+---
+
+## ADR-013: Phase 5B — Base Causal Model (`Llama-3.2-1B` Symmetric INT4) + Confidence Gating + Language Filter
+
+- **Context:** Even with the concise `PLAIN_CONT` prompt wrapper (ADR-011), `Llama-3.2-1B-Instruct` still produced chat-tuned quirks (`"Espero que tengas un día perfectamente"`, `"helping me with my math problems"`), lacked confidence gating (so weak guesses appeared in the popup), and risked language drift on short 2-word prompts.
+- **Options Considered:**
+  1. Keep `llmware/llama-3.2-1b-instruct-npu-ov` with stricter prompting.
+  2. Export an ungated **base** causal LM (`unsloth/Llama-3.2-1B`, 32/8 heads matching `NPU40XX` tile geometry) to symmetric channel-wise INT4 OpenVINO IR (`--weight-format int4 --sym --group-size -1 --ratio 1.0`) and run in raw continuation mode (`apply_chat_template=False`).
+- **Decision:** Option 2 + Phase 5B-1 safeguards in `scripts/npu_autocomplete_server.py`:
+  - **Model:** Exported `unsloth/Llama-3.2-1B` (`744M` on disk: `112/114` layers `int4_sym` per-channel, `1/114` `int8_asym` embeddings). Pinned `torch==2.8.0+cpu` in the temporary export venv because `torch>=2.16` removed `torch.jit.trace` required by `optimum-intel`.
+  - **Decoding:** `--prompt-mode raw`, `--max-completion-tokens 4`, `repetition_penalty=1.1`, `_trim_raw_continuation()` stopping cleanly at punctuation/newlines and capping at 1–3 words.
+  - **Confidence gating:** `--min-confidence 0.16` using `openvino_genai.DecodedResults.scores` (`logprobs=1`), staying silent (`""`) when unsure (gated French `"à l'Univers"`, `"audiovisualidad de"`, `"un desprecio"`, `"\nThe following is"`).
+  - **Language consistency + meta filter:** Rejects obvious EN/ES drift on clear trailing prompts (unless confidence `>= 0.75`) and chatty refusals.
+- **A/B Benchmark on Live Intel NPU 4 (40 synthetic EN/ES prompts, `scripts/eval_npu_completions.py`):**
+
+| Metric | Instruct (`5B-1`, `max_tok=10`, `min_conf=0.15`) | Base (`5B-2`, `raw`, `max_tok=4`, `min_conf=0.16`) |
+|---|---|---|
+| **Latency `p50`** | `123.0 ms` | **`112.0 ms`** (-11.0 ms) |
+| **Latency `p95`** | `233.0 ms` | **`132.1 ms`** (-100.9 ms) |
+| **Answered** | `28 / 40 (70.0%)` | **`30 / 40 (75.0%)`** |
+| **Wrong-lang drift** | `0 / 40` | **`0 / 40`** |
+| **Confidence median** | `0.196` | **`0.218`** |
+| **RAM (`MemoryCurrent`)** | `953 MiB` | `954 MiB` |
+
+- **Why / Trade-offs:** Base model predicts natural next words directly with **101 ms tighter p95 tail latency** and better English/phrase phrasing, while confidence gating silences weird web-text hallucinations automatically. Trade-off: if `/v1/chat/completions` is used heavily for assistant chat, keep an instruct model configured separately.
+- **Outcome:** Live on `127.0.0.1:11439` (`smartcomplete-npu.service`), old instruct weights & stale 17 MiB `.blob` deleted, `/tmp/ov-export-venv` & HF download cache cleaned.

@@ -4,7 +4,7 @@
 
 Evolve this fork of `ekremx25/smartcomplete` into a **Hex Keyboard–style**, system-wide predictive autocomplete engine for Arch Linux / Omarchy (Wayland + Hyprland + Fcitx5):
 - **Tier 1 (instant, < 5 ms):** Bilingual EN/ES C++ trie (accent-insensitive matching on a US keyboard), typo map, bigrams, phrases, grammar rules, and fast personal learning.
-- **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`llmware/llama-3.2-1b-instruct-npu-ov`, symmetric INT4) on `127.0.0.1:11439` for 1–3 word continuations (and reusable by other local agents/tools via OpenAI-compatible HTTP).
+- **Tier 2 (async, non-blocking, debounced ~90–100 ms):** Rolling ~150-char UTF-8 context buffer calling a battery-friendly local Intel NPU OpenVINO GenAI server (`unsloth/Llama-3.2-1B` base, symmetric INT4) on `127.0.0.1:11439` for 1–3 word continuations (with confidence gating and EN/ES language consistency filtering).
 
 Documentation:
 - [`docs/USER_GUIDE.md`](USER_GUIDE.md) — Product manual (setup, shortcuts, config reference, reusing the NPU server, troubleshooting)
@@ -19,6 +19,7 @@ Engineering diary:
 - [`docs/diary/2026-12-21-phase2-rolling-context-and-async-client.md`](diary/2026-12-21-phase2-rolling-context-and-async-client.md)
 - [`docs/diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md`](diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md)
 - [`docs/diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md`](diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md)
+- [`docs/diary/2026-12-22-phase5b-base-npu-model-and-gating.md`](diary/2026-12-22-phase5b-base-npu-model-and-gating.md)
 
 ## Repo State
 
@@ -30,7 +31,7 @@ Engineering diary:
 - **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
 - **Current branch:** `feat/phase5a-autocorrect-and-learning` (built on `feat/phase3-4-npu-bilingual` @ `34f3e06`; not pushed yet).
 - **Verified status:** `ctest --test-dir build --output-on-failure` → **19/19 passed (100%) in 22.51 sec**, zero compiler warnings.
-- **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-npu-ov"`, `p50=161.7 ms`, `p95=297.4 ms`, `MemoryCurrent=953 MiB`).
+- **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-base-npu-ov"`, `prompt_mode: "raw"`, `min_confidence: 0.16`, `max_completion_tokens: 4`, `p50=112.0 ms`, `p95=132.1 ms`, `30/40` answered, `0/40` wrong-lang drift, `MemoryCurrent=954 MiB`).
 
 ## What Is Done
 
@@ -103,4 +104,4 @@ To enable/reinstall the battery-friendly Intel NPU local model (`llmware/llama-3
 1. Install Phase 5A and restart Fcitx5:
    `cd ~/Documents/projects/smartcomplete && sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`
 2. Test live in Firefox/Omamail (`teh `, `mispelling `, `tambien `, `manana `, `porqeu `, plus immediate `Backspace` to undo).
-3. Phase 5B (next): pick up [`docs/plans/02-phase5b-5c-npu-base-model-and-lora.md`](plans/02-phase5b-5c-npu-base-model-and-lora.md) — swap NPU to a **base** causal model + token-probability confidence gating + language filter to eliminate instruct-model hallucinations.
+3. Phase 5C (optional, later): see [`docs/plans/02-phase5b-5c-npu-base-model-and-lora.md`](plans/02-phase5b-5c-npu-base-model-and-lora.md) for the opt-in local LoRA fine-tuning pipeline once 2,000–5,000 clean personal sentences are collected.

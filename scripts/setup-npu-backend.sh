@@ -5,8 +5,8 @@ set -euo pipefail
 # (and any other local tool/agent that speaks OpenAI HTTP on 127.0.0.1:11439).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODEL_REPO="${SMARTCOMPLETE_NPU_HF_REPO:-llmware/llama-3.2-1b-instruct-npu-ov}"
-MODEL_DIR="${HOME}/.local/share/smartcomplete/models/llama-3.2-1b-npu-ov"
+MODEL_REPO="${SMARTCOMPLETE_NPU_HF_REPO:-unsloth/Llama-3.2-1B}"
+MODEL_DIR="${HOME}/.local/share/smartcomplete/models/llama-3.2-1b-base-npu-ov"
 INSTALL_DIR="${HOME}/.local/share/smartcomplete"
 UNIT_DIR="${HOME}/.config/systemd/user"
 PORT="${SMARTCOMPLETE_NPU_PORT:-11439}"
@@ -29,32 +29,21 @@ if [ ! -x "${INSTALL_DIR}/venv/bin/python" ]; then
 fi
 uv pip install --python "${INSTALL_DIR}/venv/bin/python" openvino-genai
 
-echo "[3/6] Downloading ${MODEL_REPO} (~700 MB INT4 NPU-optimized) to ${MODEL_DIR}..."
+echo "[3/6] Exporting ${MODEL_REPO} (~740 MB symmetric INT4 for NPU 4) to ${MODEL_DIR}..."
 if [ -f "${MODEL_DIR}/openvino_model.xml" ]; then
-    echo "  Model already present at ${MODEL_DIR}, skipping download."
+    echo "  Model already present at ${MODEL_DIR}, skipping export."
 else
-    /usr/bin/python3 - "${MODEL_REPO}" "${MODEL_DIR}" <<'PY'
-import json
-import sys
-import urllib.request
-from pathlib import Path
-
-repo, dest = sys.argv[1], Path(sys.argv[2])
-api_url = f"https://huggingface.co/api/models/{repo}"
-with urllib.request.urlopen(api_url, timeout=30) as resp:
-    meta = json.loads(resp.read().decode("utf-8"))
-files = [s["rfilename"] for s in meta.get("siblings", []) if not s["rfilename"].endswith(".md")]
-if not files:
-    raise SystemExit(f"No files found in Hugging Face repo {repo}")
-for fname in files:
-    out = dest / fname
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists() and out.stat().st_size > 0:
-        continue
-    url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
-    print(f"  Fetching {fname} ...")
-    urllib.request.urlretrieve(url, out)
-PY
+    TMP_EXPORT_VENV="$(mktemp -d /tmp/ov-export-venv-XXXXXX)"
+    trap 'rm -rf "${TMP_EXPORT_VENV}"' EXIT
+    uv venv --python 3.12 "${TMP_EXPORT_VENV}"
+    # Pin torch==2.8.0+cpu because torch>=2.16 removed torch.jit.trace required by optimum-intel.
+    uv pip install --python "${TMP_EXPORT_VENV}/bin/python" --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu" "optimum-intel[openvino]" nncf
+    "${TMP_EXPORT_VENV}/bin/optimum-cli" export openvino \
+        --model "${MODEL_REPO}" \
+        --task text-generation-with-past \
+        --weight-format int4 --sym --group-size -1 --ratio 1.0 \
+        "${MODEL_DIR}"
+    rm -rf "${TMP_EXPORT_VENV}"
 fi
 
 echo "[4/6] Installing server script and systemd user service..."
@@ -121,7 +110,7 @@ to ~/.config/linuxcomplete/linuxcomplete.conf and restart omarchy-fcitx5.service
   "ai_rerank_enabled": true,
   "ai_mode": "generate",
   "ai_max_words": 3,
-  "ai_model": "llama-3.2-1b-npu-ov",
+  "ai_model": "llama-3.2-1b-base-npu-ov",
   "ai_api_base": "http://127.0.0.1:${PORT}/v1",
   "ai_debounce_ms": 90,
   "ai_timeout_ms": 800

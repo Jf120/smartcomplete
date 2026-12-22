@@ -74,7 +74,7 @@ def query(url: str, prompt: str, max_tokens: int) -> tuple[dict[str, Any], float
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate SmartComplete NPU server (EN/ES)")
     parser.add_argument("--url", default="http://127.0.0.1:11439/v1/completions")
-    parser.add_argument("--max-tokens", type=int, default=10)
+    parser.add_argument("--max-tokens", type=int, default=4)
     args = parser.parse_args()
 
     latencies: list[float] = []

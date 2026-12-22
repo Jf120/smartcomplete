@@ -40,7 +40,8 @@ def main() -> int:
         assert health["device"] == "MOCK", health
         assert "min_confidence" in health, health
         assert health["language_filter"] is True, health
-        assert health["prompt_mode"] == "instruct", health
+        assert health["prompt_mode"] == "raw", health
+        assert health["max_completion_tokens"] == 4, health
 
         with OPENER.open(f"http://127.0.0.1:{port}/v1/models", timeout=2) as resp:
             models = json.loads(resp.read().decode("utf-8"))
