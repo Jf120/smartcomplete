@@ -31,7 +31,7 @@ Engineering diary:
 - **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
 - **Current branch:** `feat/phase5a-autocorrect-and-learning` (built on `feat/phase3-4-npu-bilingual` @ `34f3e06`; not pushed yet).
 - **Verified status:** `ctest --test-dir build --output-on-failure` → **19/19 passed (100%) in 22.51 sec**, zero compiler warnings.
-- **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-base-npu-ov"`, `prompt_mode: "raw"`, `min_confidence: 0.16`, `max_completion_tokens: 4`, `p50=112.0 ms`, `p95=132.1 ms`, `30/40` answered, `0/40` wrong-lang drift, `MemoryCurrent=954 MiB`).
+- **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-base-npu-ov"`, `prompt_mode: "raw"`, `min_confidence: 0.15`, `repetition_penalty: 1.05`, `max_completion_tokens: 4`, 60-prompt eval: `p50=108.9 ms`, `p95=134.3 ms`, `42/54 (77.8%)` pos answered, `ctx_en 7/7`, `ctx_es 6/7`, `neg 6/6 silenced`, `0/54` wrong-lang drift, `MemoryCurrent=954 MiB`).
 
 ## What Is Done
 

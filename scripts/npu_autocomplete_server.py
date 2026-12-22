@@ -66,18 +66,43 @@ def _clean_continuation(text: str, prompt: str) -> str:
     return f" {cleaned}" if cleaned and not prompt.endswith(" ") and not cleaned[0] in ".,;:!?)']\"”’" else cleaned
 
 
+_DANGLING_TAIL = {
+    "and", "or", "but", "the", "a", "an", "of", "to", "in", "for", "with",
+    "que", "de", "y", "o", "en", "con", "por", "para", "el", "la", "un", "una", "sobre",
+}
+_THIRD_LANG_CHARS = set("àâçèêëîïôùûãõ")
+_THIRD_LANG_WORDS = {"acordo", "obrigado", "obrigada", "merci", "bonjour", "avec", "pour", "vous", "dans"}
+_GARBAGE_SYMBOLS = re.compile(r"[;#@\\|<>{}\[\]=+_~`^*]")
+
+
 def _trim_raw_continuation(raw: str, prompt: str, max_words: int = 3) -> str:
-    """Trim base-model raw output to 1-3 clean words stopping at punctuation/newline."""
-    text = raw
+    """Trim base-model raw output to 1-3 clean words, dropping dangling tail connectors."""
+    text = raw.lstrip(" ,")
     for stop in ("\n", ".", "!", "?", ","):
         idx = text.find(stop)
         if idx != -1:
             text = text[:idx]
     cleaned = _clean_continuation(text, prompt)
-    words = cleaned.strip().split()
-    if len(words) > max_words:
-        cleaned = " ".join(words[:max_words])
-    return cleaned.strip()
+    words = cleaned.strip().split()[:max_words]
+    while len(words) >= 2 and words[-1].lower() in _DANGLING_TAIL:
+        words.pop()
+    return " ".join(words).strip()
+
+
+def _is_garbage_completion(prompt: str, completion: str) -> bool:
+    """Reject non-word/symbol noise or continuations to non-alphabetic gibberish."""
+    s = completion.strip()
+    if not s:
+        return True
+    if _GARBAGE_SYMBOLS.search(s):
+        return True
+    if not any(ch.isalpha() for ch in s):
+        return True
+    # Reject keyboard-mash/symbol-only outputs when the prompt itself lacks words.
+    tail_tokens = prompt.strip().split()[-2:]
+    if tail_tokens and not any(any(ch.isalpha() for ch in t) for t in tail_tokens):
+        return True
+    return False
 
 
 def _mock_complete(prompt: str) -> tuple[str, float]:
@@ -88,6 +113,12 @@ def _mock_complete(prompt: str) -> tuple[str, float]:
         return " the quick brown", 0.45
     if "__wrong_lang_en__" in low:
         return " mañana temprano", 0.45
+    if "__third_lang__" in low:
+        return " à l'Université", 0.45
+    if "__garbage__" in low:
+        return "jkl;#", 0.45
+    if "__dangling__" in low:
+        return "buena idea que", 0.45
     if "__chatty__" in low:
         return "It seems like you're excited", 0.60
     if any(tok in low for tok in ("mañana", "manana", "hola", "gracias", "buenos", "vamos", "estás", "como")):
@@ -180,6 +211,13 @@ def passes_language_filter(prompt: str, completion: str, confidence: float | Non
     out_words = [w.lower() for w in _WORD_RE.findall(completion)]
     if not out_words:
         return True
+    low_comp = completion.lower()
+    if any(ch in _THIRD_LANG_CHARS for ch in low_comp):
+        return False
+    if "l'" in low_comp or "d'" in low_comp:
+        return False
+    if any(w in _THIRD_LANG_WORDS for w in out_words):
+        return False
     has_es_char = any(ch in _ES_CHARS for w in out_words for ch in w)
     if lang == "es":
         has_en_only = any(w in _EN_ONLY_OUT for w in out_words)
@@ -244,8 +282,21 @@ class OpenVinoGenAiPy:
         conf: float | None = None
         scores = getattr(res, "scores", None)
         if scores:
-            est_tokens = max(1, len(text.split()) + 1)
-            conf = max(0.0, min(1.0, math.exp(float(scores[0]) / est_tokens)))
+            n_tok = 0
+            try:
+                tok = pipe.get_tokenizer()
+                enc = tok.encode(text, add_special_tokens=False)
+                ids = enc.input_ids
+                shape = getattr(ids, "shape", None)
+                if shape is not None:
+                    n_tok = int(shape[-1])
+                elif hasattr(ids, "data"):
+                    n_tok = len(list(ids.data[0]))
+            except Exception:  # noqa: BLE001
+                n_tok = 0
+            if n_tok <= 0:
+                n_tok = max(1, len(text.split()) + 1)
+            conf = max(0.0, min(1.0, math.exp(float(scores[0]) / n_tok)))
         return text, conf
 
 
@@ -394,10 +445,11 @@ class InferenceBackend:
         cache_dir: str,
         idle_unload_seconds: int,
         mock: bool,
-        min_confidence: float = 0.16,
+        min_confidence: float = 0.15,
         language_filter: bool = True,
         prompt_mode: str = "raw",
         max_completion_tokens: int = 4,
+        repetition_penalty: float = 1.05,
     ) -> None:
         self.model_dir = model_dir
         self.model_name = model_name
@@ -411,6 +463,7 @@ class InferenceBackend:
         self.language_filter = bool(language_filter)
         self.prompt_mode = prompt_mode
         self.max_completion_tokens = max(0, int(max_completion_tokens))
+        self.repetition_penalty = float(repetition_penalty)
 
         self._lock = threading.Lock()
         self._ov: OpenVinoGenAiPy | OpenVinoGenAiC | None = None
@@ -537,6 +590,8 @@ class InferenceBackend:
             return "", None
         if _is_chatty_meta(text):
             return "", "chatty_meta"
+        if _is_garbage_completion(prompt, text):
+            return "", "garbage_output"
         if self.min_confidence > 0.0 and conf is not None and conf < self.min_confidence:
             return "", "low_confidence"
         if self.language_filter and not passes_language_filter(prompt, text, conf):
@@ -555,7 +610,9 @@ class InferenceBackend:
             max_tokens = min(max_tokens, self.max_completion_tokens)
         if self.mock:
             raw, conf = _mock_complete(prompt)
-            text = self._apply_stops(raw, stops)
+            text = _trim_raw_continuation(self._apply_stops(raw, stops), prompt, max_words=3)
+            if not text.strip():
+                return "", conf, None
             filtered, reason = self._filter_completion(prompt, text, conf)
             return filtered, conf, reason
 
@@ -566,7 +623,7 @@ class InferenceBackend:
                 temperature=temperature,
                 stops=stops,
                 apply_chat_template=False,
-                repetition_penalty=1.1,
+                repetition_penalty=self.repetition_penalty,
             )
             cleaned = _trim_raw_continuation(raw, prompt, max_words=3)
         else:
@@ -577,7 +634,7 @@ class InferenceBackend:
                 temperature=temperature,
                 stops=stops,
                 apply_chat_template=True,
-                repetition_penalty=1.1,
+                repetition_penalty=self.repetition_penalty,
             )
             cleaned = _clean_continuation(raw, prompt)
         filtered, reason = self._filter_completion(prompt, cleaned, conf)
@@ -785,7 +842,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-confidence",
         type=float,
-        default=float(os.environ.get("SMARTCOMPLETE_NPU_MIN_CONFIDENCE", "0.16")),
+        default=float(os.environ.get("SMARTCOMPLETE_NPU_MIN_CONFIDENCE", "0.15")),
         help="Drop completions below this approx. per-token confidence (0.0 disables).",
     )
     parser.add_argument(
@@ -807,6 +864,12 @@ def parse_args() -> argparse.Namespace:
         help="Cap /v1/completions max_tokens for snappy latency (0 = caller controls).",
     )
     parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=float(os.environ.get("SMARTCOMPLETE_NPU_REPETITION_PENALTY", "1.05")),
+        help="Repetition penalty applied during /v1/completions.",
+    )
+    parser.add_argument(
         "--mock", action="store_true", help="Run without OpenVINO weights (for tests/smoke checks)."
     )
     return parser.parse_args()
@@ -825,6 +888,7 @@ def main() -> int:
         language_filter=(args.language_filter == "on"),
         prompt_mode=args.prompt_mode,
         max_completion_tokens=args.max_completion_tokens,
+        repetition_penalty=args.repetition_penalty,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
     server.daemon_threads = True

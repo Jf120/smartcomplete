@@ -80,6 +80,17 @@ def main() -> int:
         assert chatty["choices"][0]["text"] == "", chatty
         assert chatty.get("filtered_reason") == "chatty_meta", chatty
 
+        third = post_cmpl("Nos vemos __third_lang__")
+        assert third["choices"][0]["text"] == "", third
+        assert third.get("filtered_reason") == "language_mismatch", third
+
+        garbage = post_cmpl("asdfgh __garbage__")
+        assert garbage["choices"][0]["text"] == "", garbage
+        assert garbage.get("filtered_reason") == "garbage_output", garbage
+
+        dangling = post_cmpl("Me parece una __dangling__")
+        assert dangling["choices"][0]["text"] == "buena idea", dangling
+
         chat_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=json.dumps({"messages": [{"role": "user", "content": "Hello"}]}).encode("utf-8"),

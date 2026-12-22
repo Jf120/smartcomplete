@@ -4,7 +4,7 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/share/smartcomplete/venv/bin/python %h/.local/share/smartcomplete/npu_autocomplete_server.py --host 127.0.0.1 --port 11439 --device NPU --prompt-mode raw --min-confidence 0.16 --max-completion-tokens 4 --model-name llama-3.2-1b-base-npu-ov --idle-unload-seconds 600
+ExecStart=%h/.local/share/smartcomplete/venv/bin/python %h/.local/share/smartcomplete/npu_autocomplete_server.py --host 127.0.0.1 --port 11439 --device NPU --prompt-mode raw --min-confidence 0.15 --max-completion-tokens 4 --repetition-penalty 1.05 --model-name llama-3.2-1b-base-npu-ov --idle-unload-seconds 600
 Restart=on-failure
 RestartSec=3
 Nice=5
