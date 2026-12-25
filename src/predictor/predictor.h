@@ -25,6 +25,8 @@ struct PredictorConfig {
     int complete_word_extension_min_score = 150;
     bool learn_new_words = true;
     bool auto_correct_enabled = true;
+    bool collect_training_data = false;
+    std::string training_corpus_path = "";
     bool ai_rerank_enabled = false;
     bool ai_smart_fallback = true;
     bool ai_debug_logging = false;

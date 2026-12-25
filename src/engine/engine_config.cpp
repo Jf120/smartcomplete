@@ -30,6 +30,8 @@ void load_predictor_config_from_file(const std::filesystem::path& path, Predicto
     read_int("complete_word_extension_min_score", config.complete_word_extension_min_score);
     read_bool("learn_new_words", config.learn_new_words);
     read_bool("auto_correct_enabled", config.auto_correct_enabled);
+    read_bool("collect_training_data", config.collect_training_data);
+    read_str("training_corpus_path", config.training_corpus_path);
     read_bool("ai_rerank_enabled", config.ai_rerank_enabled);
     read_bool("ai_smart_fallback", config.ai_smart_fallback);
     read_bool("ai_debug_logging", config.ai_debug_logging);
@@ -91,6 +93,7 @@ void apply_predictor_env_overrides(PredictorConfig& config) {
 
     env_bool("LINUXCOMPLETE_AI_ENABLED", config.ai_rerank_enabled);
     env_bool("LINUXCOMPLETE_AUTO_CORRECT", config.auto_correct_enabled);
+    env_bool("LINUXCOMPLETE_COLLECT_TRAINING_DATA", config.collect_training_data);
     env_bool("LINUXCOMPLETE_AI_SMART_FALLBACK", config.ai_smart_fallback);
     env_bool("LINUXCOMPLETE_AI_DEBUG", config.ai_debug_logging);
     env_int("LINUXCOMPLETE_AI_TIMEOUT_MS", config.ai_timeout_ms);

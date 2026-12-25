@@ -20,6 +20,7 @@ Engineering diary:
 - [`docs/diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md`](diary/2026-12-21-phase3-4-npu-generative-and-bilingual.md)
 - [`docs/diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md`](diary/2026-12-21-phase5a-autocorrect-and-bilingual-data.md)
 - [`docs/diary/2026-12-22-phase5b-base-npu-model-and-gating.md`](diary/2026-12-22-phase5b-base-npu-model-and-gating.md)
+- [`docs/diary/2026-12-24-phase5c-corpus-collector-and-lora-pipeline.md`](diary/2026-12-24-phase5c-corpus-collector-and-lora-pipeline.md)
 
 ## Repo State
 
@@ -30,7 +31,7 @@ Engineering diary:
 - **`main`:** Includes `feat/ux-tweaks` (`310e980`, fast-forward merged locally; not pushed yet).
 - **`feat/phase2-async-context`:** Ends at `9ec8889` (Phase 2 + XCompose forwarding; not pushed yet).
 - **Current branch:** `feat/phase5a-autocorrect-and-learning` (built on `feat/phase3-4-npu-bilingual` @ `34f3e06`; not pushed yet).
-- **Verified status:** `ctest --test-dir build --output-on-failure` → **19/19 passed (100%) in 22.51 sec**, zero compiler warnings.
+- **Verified status:** `ctest --test-dir build --output-on-failure` → **21/21 passed (100%) in 23.39 sec**, zero compiler warnings.
 - **Live Intel NPU 4 status:** `smartcomplete-npu.service` active on `127.0.0.1:11439` (`device: "NPU"`, `backend: "openvino_genai_py"`, `model: "llama-3.2-1b-base-npu-ov"`, `prompt_mode: "raw"`, `min_confidence: 0.15`, `repetition_penalty: 1.05`, `max_completion_tokens: 4`, 60-prompt eval: `p50=108.9 ms`, `p95=134.3 ms`, `42/54 (77.8%)` pos answered, `ctx_en 7/7`, `ctx_es 6/7`, `neg 6/6 silenced`, `0/54` wrong-lang drift, `MemoryCurrent=954 MiB`).
 
 ## What Is Done
@@ -99,9 +100,14 @@ To enable/reinstall the battery-friendly Intel NPU local model (`llmware/llama-3
    - Raised `user_ngram_` weight (`6→500`, `previous_word_` `4→120`), added autosave every 25 words, and added Spanish sentence starters.
    - Added `tests/autocorrect_test.cpp` (`19/19` CTest passing).
 
+### Phase 5C (Opt-In Collector & LoRA Pipeline)
+- Implemented `CorpusCollector` (`src/predictor/corpus_collector.{h,cpp}`) wired into `LinuxCompleteEngine` (default `false` in repo; enabled in live user config). Writes `0600` JSONL inside a `0700` dir after PII/secret scrubbing; never records `Password`, `Url`, `Sensitive`, or blocklisted apps.
+- Added `scripts/train_lora.py` (`--dry-run`, `--import-text`, LoRA `q/k/v/o_proj` `r=8` train & merge) and `scripts/export_lora_npu.sh` (ephemeral `uv` venv, symmetric INT4 export to `llama-3.2-1b-personal-npu-ov`, keeps base intact for rollback).
+- Added `tests/corpus_collector_test.cpp` and `tests/phase5c_pipeline_test.py` (**21/21** CTest passing).
+
 ## Next Steps (Continue Here)
 
-1. Install Phase 5A and restart Fcitx5:
+1. Install latest C++ build (includes `Escape`/undo fix + Phase 5C collector):
    `cd ~/Documents/projects/smartcomplete && sudo cmake --install build && systemctl --user restart omarchy-fcitx5.service`
-2. Test live in Firefox/Omamail (`teh `, `mispelling `, `tambien `, `manana `, `porqeu `, plus immediate `Backspace` to undo).
-3. Phase 5C (optional, later): see [`docs/plans/02-phase5b-5c-npu-base-model-and-lora.md`](plans/02-phase5b-5c-npu-base-model-and-lora.md) for the opt-in local LoRA fine-tuning pipeline once 2,000–5,000 clean personal sentences are collected.
+2. Check corpus readiness anytime: `/usr/bin/python3 scripts/train_lora.py --dry-run`.
+3. Once `>= 500` clean sentences exist (or bootstrapped via `--import-text`), run `./scripts/export_lora_npu.sh`, A/B benchmark with `scripts/eval_npu_completions.py`, and promote if it beats base.

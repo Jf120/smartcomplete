@@ -116,6 +116,7 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
     "min_prefix_length": 2,
     "learn_new_words": true,
     "auto_correct_enabled": true,
+    "collect_training_data": false,
 
     "languages": ["en", "es"],
 
@@ -142,6 +143,8 @@ Edit `~/.config/linuxcomplete/linuxcomplete.conf`, then restart Fcitx5 (`systemc
 | `min_prefix_length` | `2` | Minimum characters before prefix completions appear. |
 | `learn_new_words` | `true` | Learn and boost words/bigrams you accept or type (autosaves every 25 words). |
 | `auto_correct_enabled` | `true` | Enables automatic `Space` typo & unambiguous accent correction (override with `LINUXCOMPLETE_AUTO_CORRECT=0/1`). |
+| `collect_training_data` | `false` | Opt-in local PII-scrubbed sentence collector (`0700`/`0600` JSONL) for optional Phase 5C LoRA personalization (override with `LINUXCOMPLETE_COLLECT_TRAINING_DATA=0/1`). |
+| `training_corpus_path` | *(default under `~/.local/share/smartcomplete/training/corpus.jsonl`)* | Optional override path for the local training corpus JSONL. |
 | `languages` | `["en", "es"]` | Active Tier 1 dictionaries loaded together. |
 | `disabled_programs` | *(27 terminals/shells)* | **Replaces** the default blocklist if specified. |
 | `disabled_programs_extend` | `[]` | **Appends** app names to the default blocklist (recommended). Prefix matching only applies to names `>= 4` chars so `"st"` won't block `"steam"` or `"studio"`. |
@@ -203,6 +206,25 @@ systemctl --user daemon-reload && systemctl --user restart smartcomplete-npu.ser
 - **Password & URL fields:** SmartComplete completely bypasses these inputs — no popup, no buffer, no learning, no AI.
 - **Sensitive fields (`autocomplete="off"`):** Offline Tier 1 suggestions still work, but words are **never** learned, stored in the rolling context buffer, or sent to Tier 2 AI.
 - **Local-only AI:** The NPU server binds exclusively to `127.0.0.1:11439` and makes zero outbound calls after model download.
+- **Opt-in training corpus:** `collect_training_data` defaults to `false`; when enabled, every sentence is PII-scrubbed and saved strictly locally (`0700` dir / `0600` JSONL).
+
+---
+
+## Personalizing Your NPU Model (Phase 5C LoRA)
+
+Once you have opted in (`"collect_training_data": true` in `~/.config/linuxcomplete/linuxcomplete.conf`), SmartComplete quietly collects clean, PII-scrubbed EN/ES sentences locally at `~/.local/share/smartcomplete/training/corpus.jsonl`.
+
+### 1. Check corpus readiness (no PyTorch needed)
+```bash
+/usr/bin/python3 ~/Documents/projects/smartcomplete/scripts/train_lora.py --dry-run
+```
+You can also include local plain-text or Markdown files with `--import-text ~/path/to/notes.txt`.
+
+### 2. Train, merge, and export to Intel NPU 4
+```bash
+~/Documents/projects/smartcomplete/scripts/export_lora_npu.sh
+```
+This exports a separate symmetric INT4 model to `~/.local/share/smartcomplete/models/llama-3.2-1b-personal-npu-ov` (keeping `llama-3.2-1b-base-npu-ov` intact for instant rollback) and prints exact commands to A/B benchmark via `scripts/eval_npu_completions.py` and promote or roll back.
 
 ---
 

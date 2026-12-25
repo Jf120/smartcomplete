@@ -44,6 +44,7 @@ add_library(linuxcomplete_predictor STATIC
     src/predictor/predictor.cpp
     src/predictor/ai_reranker.cpp
     src/predictor/autocorrect.cpp
+    src/predictor/corpus_collector.cpp
     src/predictor/context_buffer.cpp
     src/predictor/dictionary.cpp
     src/predictor/ngram.cpp
@@ -259,3 +260,16 @@ target_compile_definitions(linuxcomplete_autocorrect_test PRIVATE
 )
 add_test(NAME linuxcomplete_autocorrect_regression COMMAND linuxcomplete_autocorrect_test)
 set_tests_properties(linuxcomplete_autocorrect_regression PROPERTIES TIMEOUT 60)
+
+add_executable(linuxcomplete_corpus_collector_test
+    tests/corpus_collector_test.cpp
+    src/engine/engine.cpp
+    src/engine/engine_config.cpp
+)
+target_link_libraries(linuxcomplete_corpus_collector_test PRIVATE Fcitx5::Core linuxcomplete_predictor)
+add_test(NAME linuxcomplete_corpus_collector_regression COMMAND linuxcomplete_corpus_collector_test)
+set_tests_properties(linuxcomplete_corpus_collector_regression PROPERTIES TIMEOUT 60)
+
+add_test(NAME linuxcomplete_phase5c_pipeline
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/phase5c_pipeline_test.py
+)

@@ -64,6 +64,11 @@ LinuxCompleteEngine::LinuxCompleteEngine(fcitx::Instance* instance)
     }
 
     context_buffer_ = RollingContextBuffer(config.context_buffer_max_chars);
+    const std::string corpus_path =
+        !config.training_corpus_path.empty()
+            ? config.training_corpus_path
+            : (std::filesystem::path(home) / ".local" / "share" / "smartcomplete" / "training" / "corpus.jsonl").string();
+    corpus_collector_ = CorpusCollector(config.collect_training_data, corpus_path);
 
     AiRerankerConfig ai_config;
     ai_config.enabled = config.ai_rerank_enabled;
@@ -116,6 +121,40 @@ void LinuxCompleteEngine::reset_context_and_generation() {
     bump_generation();
 }
 
+void LinuxCompleteEngine::append_sentence(const std::string& text) {
+    if (!corpus_collector_.is_enabled() || text.empty()) return;
+    current_sentence_ += text;
+    if (current_sentence_.size() > 512) {
+        flush_sentence();
+    }
+}
+
+void LinuxCompleteEngine::pop_sentence_char() {
+    if (!corpus_collector_.is_enabled() || current_sentence_.empty()) return;
+    std::size_t i = current_sentence_.size() - 1;
+    while (i > 0 && (static_cast<unsigned char>(current_sentence_[i]) & 0xC0) == 0x80) --i;
+    current_sentence_.erase(i);
+}
+
+void LinuxCompleteEngine::replace_sentence_suffix(std::size_t codepoints, const std::string& text) {
+    if (!corpus_collector_.is_enabled()) return;
+    for (std::size_t k = 0; k < codepoints && !current_sentence_.empty(); ++k) {
+        pop_sentence_char();
+    }
+    current_sentence_ += text;
+}
+
+void LinuxCompleteEngine::flush_sentence() {
+    if (corpus_collector_.is_enabled() && !current_sentence_.empty()) {
+        corpus_collector_.record(current_sentence_);
+    }
+    current_sentence_.clear();
+}
+
+void LinuxCompleteEngine::clear_sentence() {
+    current_sentence_.clear();
+}
+
 // ═══════════════════════════════════════════
 // Fcitx5 lifecycle
 // ═══════════════════════════════════════════
@@ -146,6 +185,7 @@ void LinuxCompleteEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputC
 void LinuxCompleteEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     reset_compose_ic(event.inputContext());
     if (predictor_) predictor_->clear_buffer();
+    flush_sentence();
     reset_context_and_generation();
     has_active_ic_ = false;
     pending_undo_.active = false;
@@ -156,6 +196,7 @@ void LinuxCompleteEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::Inpu
 void LinuxCompleteEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     reset_compose_ic(event.inputContext());
     if (predictor_) predictor_->clear_buffer();
+    flush_sentence();
     reset_context_and_generation();
     has_active_ic_ = false;
     pending_undo_.active = false;
@@ -198,6 +239,7 @@ bool LinuxCompleteEngine::bypass_protected_field(fcitx::InputContext* ic) {
                            ? "bypass:Password"
                            : "bypass:Url");
     // Never inject a completion or retain context from URL/password fields.
+    clear_sentence();
     if (predictor_) predictor_->on_sentence_boundary();
     reset_context_and_generation();
     current_candidates_.clear();
@@ -260,6 +302,7 @@ bool LinuxCompleteEngine::handle_compose(fcitx::InputContext* ic, fcitx::KeyEven
         ic->commitString(buf);
         if (allow_context) {
             context_buffer_.append(buf);
+            append_sentence(buf);
             bump_generation();
         }
         predictor_->clear_buffer();
@@ -284,6 +327,7 @@ bool LinuxCompleteEngine::handle_compose(fcitx::InputContext* ic, fcitx::KeyEven
     ic->commitString(*composed);
     if (allow_context) {
         context_buffer_.append(*composed);
+        append_sentence(*composed);
         bump_generation();
     }
     event.filterAndAccept();
@@ -302,6 +346,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         active_ic_uuid_ = ic->uuid();
         has_active_ic_ = true;
         pending_undo_.active = false;
+        flush_sentence();
         if (predictor_) predictor_->on_sentence_boundary();
         reset_context_and_generation();
     }
@@ -309,6 +354,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     const bool sensitive = is_sensitive_field(ic);
     if (sensitive) {
         debug_log_once(ic, "sensitive:tier1_only");
+        clear_sentence();
         reset_context_and_generation();
     }
 
@@ -324,6 +370,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             ic->commitString(predictor_->buffer());
             predictor_->clear_buffer();
         }
+        clear_sentence();
         reset_context_and_generation();
         current_candidates_.clear();
         clear_state(ic);
@@ -345,6 +392,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             current_candidates_.clear();
             clear_state(ic);
         }
+        clear_sentence();
         reset_context_and_generation();
         return; // Let Fcitx5 forward the raw key unchanged.
     }
@@ -355,15 +403,22 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             const std::string buf = predictor_->buffer();
             if (!sensitive && buf.length() >= 3) predictor_->learn_word(buf);
             ic->commitString(buf);
-            if (!sensitive) context_buffer_.append(buf);
+            if (!sensitive) {
+                context_buffer_.append(buf);
+                append_sentence(buf);
+            }
             predictor_->on_word_boundary();
         }
         ic->commitString(punct);
         if (!sensitive) {
             context_buffer_.append(punct);
+            append_sentence(punct);
             bump_generation();
         }
-        if (sentence_end) predictor_->on_sentence_boundary();
+        if (sentence_end) {
+            flush_sentence();
+            predictor_->on_sentence_boundary();
+        }
         current_candidates_.clear();
         clear_state(ic);
         event.filterAndAccept();
@@ -406,6 +461,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             ic->commitString(predictor_->buffer());
             predictor_->clear_buffer();
         }
+        clear_sentence();
         reset_context_and_generation();
         current_candidates_.clear();
         clear_state(ic);
@@ -427,10 +483,13 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
     // ── Enter: commit raw buffer and let the app insert a newline ──
     if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
         if (!predictor_->buffer().empty()) {
-            if (!sensitive && predictor_->buffer().length() >= 3) predictor_->learn_word(predictor_->buffer());
-            ic->commitString(predictor_->buffer());
+            const std::string buf = predictor_->buffer();
+            if (!sensitive && buf.length() >= 3) predictor_->learn_word(buf);
+            ic->commitString(buf);
+            if (!sensitive) append_sentence(buf);
             predictor_->on_word_boundary();
         }
+        flush_sentence();
         predictor_->on_sentence_boundary();
         reset_context_and_generation();
         current_candidates_.clear();
@@ -445,6 +504,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             ic->commitString(buf);
             if (!sensitive) {
                 context_buffer_.append(buf);
+                append_sentence(buf);
                 predictor_->reject_autocorrect(buf);
             }
             predictor_->on_word_boundary();
@@ -477,11 +537,17 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             const std::string buf = predictor_->buffer();
             if (!sensitive && buf.length() >= 3) predictor_->learn_word(buf);
             ic->commitString(buf + " ");
-            if (!sensitive) context_buffer_.append(buf + " ");
+            if (!sensitive) {
+                context_buffer_.append(buf + " ");
+                append_sentence(buf + " ");
+            }
             predictor_->on_word_boundary();
         } else {
             ic->commitString(" ");
-            if (!sensitive) context_buffer_.append(" ");
+            if (!sensitive) {
+                context_buffer_.append(" ");
+                append_sentence(" ");
+            }
         }
         current_candidates_.clear();
         selected_index_ = -1;
@@ -544,6 +610,7 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
                 ic->commitString(restore);
                 if (!sensitive) {
                     context_buffer_.replace_suffix(del, restore);
+                    replace_sentence_suffix(del, restore);
                     predictor_->reject_autocorrect(pending_undo_.original);
                 }
                 bump_generation();
@@ -559,11 +626,13 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
                 }
                 pending_undo_.active = false;
                 context_buffer_.pop_char();
+                pop_sentence_char();
                 bump_generation();
             }
         } else {
             pending_undo_.active = false;
             context_buffer_.pop_char();
+            pop_sentence_char();
             bump_generation();
         }
         return;
@@ -593,9 +662,12 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
 
     const auto sym = key.sym();
     if (!sensitive && sym >= 0x20 && sym <= 0x7e) {
-        context_buffer_.append(std::string(1, static_cast<char>(sym)));
+        const std::string s(1, static_cast<char>(sym));
+        context_buffer_.append(s);
+        append_sentence(s);
         bump_generation();
     } else {
+        clear_sentence();
         reset_context_and_generation();
     }
 }
@@ -635,6 +707,7 @@ void LinuxCompleteEngine::commit_candidate(fcitx::InputContext* ic, const std::s
     ic->commitString(final_word);
     if (!sensitive) {
         context_buffer_.append(final_word);
+        append_sentence(final_word);
         bump_generation();
     }
     predictor_->clear_buffer();
@@ -924,6 +997,7 @@ bool LinuxCompleteEngine::apply_space_autocorrect(fcitx::InputContext* ic, bool&
         ic->commitString(correction.replacement + " ");
         if (!sensitive) {
             context_buffer_.replace_suffix(del, correction.replacement + " ");
+            replace_sentence_suffix(del, correction.replacement + " ");
         }
         predictor_->replace_last_committed_and_current(correction.replacement);
         pending_undo_ = {true, ic->uuid(), original, correction.replacement, true, prev_word};
@@ -937,6 +1011,7 @@ bool LinuxCompleteEngine::apply_space_autocorrect(fcitx::InputContext* ic, bool&
 
     ic->commitString(correction.replacement + " ");
     context_buffer_.append(correction.replacement + " ");
+    append_sentence(correction.replacement + " ");
     predictor_->replace_current_word(correction.replacement);
     pending_undo_ = {true, ic->uuid(), original, correction.replacement, false, ""};
     swallow_space = true;

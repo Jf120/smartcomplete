@@ -23,6 +23,7 @@ This document records every major technical and product decision made in this fo
 | [ADR-011](#adr-011-continuation-prompt-wrapper--chat-template-eos-stopping) | Continuation Prompt Wrapper & Chat-Template EOS | Accepted | Prompting |
 | [ADR-012](#adr-012-corpus-calibrated-bilingual-data-qwerty-autocorrect-backspace-undo--personal-bigram-weighting) | Corpus Bilingual Data, QWERTY Autocorrect & Undo | Accepted | NLP / UX |
 | [ADR-013](#adr-013-phase-5b--base-causal-model-llama-32-1b-symmetric-int4--confidence-gating--language-filter) | Base Causal Model + Confidence Gating + Lang Filter | Accepted | Local AI |
+| [ADR-014](#adr-014-phase-5c--opt-in-pii-scrubbed-local-corpus-collector--lora-to-openvino-int4-pipeline) | Opt-In Corpus Collector & LoRA NPU Pipeline | Accepted | Local AI / Privacy |
 
 ---
 
@@ -251,3 +252,23 @@ This document records every major technical and product decision made in this fo
 
 - **Why / Trade-offs:** Base model predicts natural next words directly with **101 ms tighter p95 tail latency** and better English/phrase phrasing, while confidence gating silences weird web-text hallucinations automatically. Trade-off: if `/v1/chat/completions` is used heavily for assistant chat, keep an instruct model configured separately.
 - **Outcome:** Live on `127.0.0.1:11439` (`smartcomplete-npu.service`), old instruct weights & stale 17 MiB `.blob` deleted, `/tmp/ov-export-venv` & HF download cache cleaned.
+
+---
+
+## ADR-014: Phase 5C — Opt-In PII-Scrubbed Local Corpus Collector & LoRA-to-OpenVINO INT4 Pipeline
+
+- **Context:** After Phase 5A (corpus bilingual data + QWERTY autocorrect + personal bigrams) and Phase 5B (base `Llama-3.2-1B` INT4 on Intel NPU 4 with confidence/language filtering), the final layer of personalization is adapting the model's weights to a user's own phrasing style across English, Spanish, and Spanglish.
+- **Decision:**
+  1. **Opt-in `CorpusCollector` (`src/predictor/corpus_collector.{h,cpp}`):**
+     - **Disabled by default** (`collect_training_data = false` in repo `config/linuxcomplete.conf` and `PredictorConfig`).
+     - When enabled, writes JSONL (`{"text": "..."}`) exclusively to `~/.local/share/smartcomplete/training/corpus.jsonl` with directory mode **`0700`** and file mode **`0600`**.
+     - Double-guarded privacy: engine clears the pending sentence without recording on `Password`, `Url`, `Sensitive`, blocklisted apps, `Ctrl`/`Alt`/`Super` shortcuts, and cursor jumps. Scrubber rejects `< 20` chars, `< 4` alphabetic words, control chars, emails (`@`), URLs, local paths, secret/API-key prefixes (`sk-`, `ghp_`, `aiza`, `bearer `), long mixed alphanumeric tokens (`>= 24` chars), and `>= 4` consecutive digits.
+     - Deduplicates consecutive identical sentences and caps at `50,000` lines.
+  2. **LoRA fine-tuning & merge (`scripts/train_lora.py`):**
+     - Mirrors the PII scrubber as a second safety net, supports `--import-text` for bootstrapping from local `.txt`/`.md` files, and provides `--dry-run` (stdlib-only, no PyTorch required) to check sample count, EN/ES ratio, and readiness vs `--min-samples` (`500`).
+     - Trains attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `r=8`, `lora_alpha=16`) on `unsloth/Llama-3.2-1B` and merges via `merge_and_unload()`.
+  3. **End-to-end NPU export (`scripts/export_lora_npu.sh`):**
+     - Uses an ephemeral `uv` Python 3.12 venv (`torch==2.8.0+cpu`, auto-cleaned via `trap`), exports symmetric channel-wise INT4 (`--sym --group-size -1 --ratio 1.0`) to `~/.local/share/smartcomplete/models/llama-3.2-1b-personal-npu-ov`, and smoke-tests on Intel NPU 4.
+     - Keeps `llama-3.2-1b-base-npu-ov` untouched for instant rollback and side-by-side A/B evaluation (`scripts/eval_npu_completions.py`).
+- **Why / Trade-offs:** Keeps privacy strictly local and opt-in, avoids ever committing personal text or weights, and makes periodic model personalization reproducible in one command.
+- **Outcome:** **21/21 CTest passed (100%) in 23.39 sec**, zero compiler warnings.

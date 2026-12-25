@@ -17,6 +17,7 @@
 
 #include "predictor/ai_reranker.h"
 #include "predictor/context_buffer.h"
+#include "predictor/corpus_collector.h"
 #include "predictor/predictor.h"
 
 namespace linuxcomplete {
@@ -74,6 +75,8 @@ public:
     };
 
     const std::string& context_text() const { return context_buffer_.text(); }
+    bool is_corpus_collection_enabled() const { return corpus_collector_.is_enabled(); }
+    const std::string& corpus_path() const { return corpus_collector_.path(); }
     uint64_t current_generation() const { return generation_.load(std::memory_order_acquire); }
     void set_main_loop_dispatcher_for_test(MainLoopDispatcher dispatcher);
     void set_compose_hooks_for_test(ComposeHooks hooks);
@@ -96,6 +99,8 @@ private:
     fcitx::Instance* instance_;
     std::unique_ptr<Predictor> predictor_;
     RollingContextBuffer context_buffer_;
+    CorpusCollector corpus_collector_;
+    std::string current_sentence_;
     std::unique_ptr<AsyncAiReranker> async_reranker_;
     std::atomic<uint64_t> generation_{0};
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
@@ -112,6 +117,11 @@ private:
 
     uint64_t bump_generation();
     void reset_context_and_generation();
+    void append_sentence(const std::string& text);
+    void pop_sentence_char();
+    void replace_sentence_suffix(std::size_t codepoints, const std::string& text);
+    void flush_sentence();
+    void clear_sentence();
     void update_candidates(fcitx::InputContext* ic);
     void update_next_word_candidates(fcitx::InputContext* ic);
     fcitx::Text build_preedit_text(const std::string& buffer,
