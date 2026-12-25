@@ -438,10 +438,23 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
         return;
     }
 
-    // ── Escape: dismiss ──
+    // ── Escape: commit literal buffer, dismiss suggestions, and block autocorrect ──
     if (key.check(FcitxKey_Escape)) {
-        if (!predictor_->buffer().empty() || !current_candidates_.empty()) {
-            predictor_->clear_buffer();
+        if (!predictor_->buffer().empty()) {
+            const std::string buf = predictor_->buffer();
+            ic->commitString(buf);
+            if (!sensitive) {
+                context_buffer_.append(buf);
+                predictor_->reject_autocorrect(buf);
+            }
+            predictor_->on_word_boundary();
+            pending_undo_.active = false;
+            bump_generation();
+            current_candidates_.clear();
+            clear_state(ic);
+            event.filterAndAccept();
+        } else if (!current_candidates_.empty()) {
+            pending_undo_.active = false;
             bump_generation();
             current_candidates_.clear();
             clear_state(ic);
@@ -518,26 +531,36 @@ void LinuxCompleteEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEve
             predictor_->pop_char();
             update_candidates(ic);
             event.filterAndAccept();
-        } else if (pending_undo_.active && pending_undo_.ic_uuid == ic->uuid() &&
-                   ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
-                   ic->surroundingText().isValid()) {
-            const auto del =
-                static_cast<unsigned int>(fcitx::utf8::length(pending_undo_.replacement)) + 1u;
-            const std::string restore =
-                pending_undo_.merged_previous
-                    ? (pending_undo_.prev_word + " " + pending_undo_.original)
-                    : pending_undo_.original;
-            ic->deleteSurroundingText(-static_cast<int>(del), del);
-            ic->commitString(restore);
-            if (!sensitive) {
-                context_buffer_.replace_suffix(del, restore);
-                predictor_->reject_autocorrect(pending_undo_.original);
+        } else if (pending_undo_.active && pending_undo_.ic_uuid == ic->uuid()) {
+            if (ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
+                ic->surroundingText().isValid()) {
+                const auto del =
+                    static_cast<unsigned int>(fcitx::utf8::length(pending_undo_.replacement)) + 1u;
+                const std::string restore =
+                    pending_undo_.merged_previous
+                        ? (pending_undo_.prev_word + " " + pending_undo_.original)
+                        : pending_undo_.original;
+                ic->deleteSurroundingText(-static_cast<int>(del), del);
+                ic->commitString(restore);
+                if (!sensitive) {
+                    context_buffer_.replace_suffix(del, restore);
+                    predictor_->reject_autocorrect(pending_undo_.original);
+                }
+                bump_generation();
+                pending_undo_.active = false;
+                current_candidates_.clear();
+                clear_state(ic);
+                event.filterAndAccept();
+            } else {
+                // App doesn't expose SurroundingText (e.g. Electron/some browsers):
+                // still record the rejection permanently, and let BackSpace pass through.
+                if (!sensitive) {
+                    predictor_->reject_autocorrect(pending_undo_.original);
+                }
+                pending_undo_.active = false;
+                context_buffer_.pop_char();
+                bump_generation();
             }
-            bump_generation();
-            pending_undo_.active = false;
-            current_candidates_.clear();
-            clear_state(ic);
-            event.filterAndAccept();
         } else {
             pending_undo_.active = false;
             context_buffer_.pop_char();

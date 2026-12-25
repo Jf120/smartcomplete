@@ -282,7 +282,11 @@ void test_context_resets() {
     seed(client_a);
     type_word(engine, client_b, "ok");
     EXPECT(engine.context_text().empty());
+    // Escape commits literal "ok" instead of deleting it.
     send(engine, client_b, fcitx::Key(FcitxKey_Escape));
+    EXPECT(engine.context_text() == "ok");
+    send(engine, client_b, fcitx::Key(FcitxKey_Return));
+    EXPECT(engine.context_text().empty());
 
     // Password field
     seed(client_b);

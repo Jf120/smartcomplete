@@ -260,6 +260,50 @@ void test_personal_bigram_learning() {
     }
 }
 
+void test_escape_commits_literal_and_prevents_autocorrect() {
+    IsolatedHome home;
+    fcitx::InputContextManager manager;
+    Client client(manager);
+    client.setCapabilityFlags(fcitx::CapabilityFlags{fcitx::CapabilityFlag::Preedit,
+                                                     fcitx::CapabilityFlag::SurroundingText});
+    linuxcomplete::LinuxCompleteEngine engine(nullptr);
+
+    // Mid-word Escape must commit literal "teh" (never delete it) and dismiss popup.
+    type_word(engine, client, "teh");
+    EXPECT(send(engine, client, fcitx::Key(FcitxKey_Escape)));
+    EXPECT_EQ(client.committed, std::string("teh"));
+    EXPECT(client.displayed_preedit.empty());
+    EXPECT(client.inputPanel().candidateList() == nullptr);
+
+    // Subsequent "teh" + Space must NOT autocorrect back to "the ".
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    type_word(engine, client, "teh");
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    EXPECT_EQ(client.committed, std::string("teh teh "));
+}
+
+void test_backspace_without_surrounding_text_learns_rejection() {
+    IsolatedHome home;
+    fcitx::InputContextManager manager;
+    Client client(manager);
+    // Explicitly omit CapabilityFlag::SurroundingText (like Electron/some browsers).
+    client.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+    linuxcomplete::LinuxCompleteEngine engine(nullptr);
+
+    // First time: "teh" + Space -> "the "
+    type_word(engine, client, "teh");
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    EXPECT_EQ(client.committed, std::string("the "));
+
+    // Backspace passes through to the app, AND still records "teh" in never_autocorrect.
+    EXPECT(!send(engine, client, fcitx::Key(FcitxKey_BackSpace)));
+
+    // Re-typing "teh" + Space must NOT autocorrect back to "the ".
+    type_word(engine, client, "teh");
+    send(engine, client, fcitx::Key(FcitxKey_space));
+    EXPECT_EQ(client.committed, std::string("the teh "));
+}
+
 } // namespace
 
 int main() {
@@ -268,6 +312,8 @@ int main() {
     test_ambiguous_and_safety_guards();
     test_same_length_popup_correction();
     test_space_autocorrect_and_backspace_undo();
+    test_escape_commits_literal_and_prevents_autocorrect();
+    test_backspace_without_surrounding_text_learns_rejection();
     test_personal_bigram_learning();
     std::cout << "Autocorrect test failures: " << failures << '\n';
     return failures ? 1 : 0;

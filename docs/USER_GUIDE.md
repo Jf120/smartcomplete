@@ -60,7 +60,7 @@ This script:
 | `Space` | Commit the current word, apply safe autocorrect/auto-accent, and trigger next-word predictions |
 | `Backspace` *(immediately after autocorrect)* | Undo the autocorrection and permanently add that word to your `never_autocorrect.txt` list |
 | `Enter` | Insert a newline / submit (never accidentally accepts a suggestion) |
-| `Esc` | Dismiss the suggestion bar |
+| `Esc` | Commit your exact typed word as-is, dismiss suggestions, and prevent autocorrecting it |
 | `Ctrl+Space` | Toggle SmartComplete on/off |
 | `Shift+CapsLock` | Compose key (`Multi_key`) for accents and `~/.XCompose` macros |
 
@@ -70,7 +70,7 @@ When `"auto_correct_enabled": true` (default), pressing `Space` automatically fi
 - **English:** `teh ` → `the `, `recieve ` → `receive `, `tomorow ` → `tomorrow `, `helo ` → `hello `, `mispelling ` → `misspelling `
 - **Spanish:** `tambien ` → `también `, `manana ` → `mañana `, `informacion ` → `información `, `espanol ` → `español `, `porqeu ` → `porque `, `gracais ` → `gracias `
 - **What it never touches:** ALL-CAPS acronyms (`API`, `NPU`), `camelCase`, words with digits/symbols, valid EN/ES/learned words, and ambiguous Spanish words (`esta`, `si`, `mas`, `como`, `que`, `solo`, `tu`, `el`, `mi`, `se`, `de`, `te`).
-- **Undo in one keystroke:** If an autocorrection ever guesses wrong, press `Backspace` immediately after `Space`. SmartComplete restores what you literally typed, learns it, and saves it to `~/.local/share/linuxcomplete/user/never_autocorrect.txt` so it won't rewrite that word again.
+- **Undo in one keystroke:** If an autocorrection ever guesses wrong, press `Backspace` immediately after `Space`. In apps with `SurroundingText`, SmartComplete restores what you literally typed; even in apps without `SurroundingText` (some Electron/browser fields), `Backspace` still permanently adds the word to `~/.local/share/linuxcomplete/user/never_autocorrect.txt` so it won't fight you again. You can also press `Esc` mid-word to keep your exact typed word and block autocorrecting it.
 
 ### Bilingual Typing (No Layout Switching Needed)
 
